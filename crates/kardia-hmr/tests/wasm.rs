@@ -431,3 +431,51 @@ async fn making_a_wasm_guest_and_its_plugin_instantiates_nothing() {
     let error = WasmGuest::new("(module", WasmLimits::new()).err().unwrap();
     assert!(error.to_string().contains("expected"), "{error}");
 }
+
+/// An action whose implementation is asynchronous, so answering it needs a
+/// runtime rather than the FFI callback that reaches it.
+struct Waiting;
+
+impl kardia_hmr::HostAction for Waiting {
+    fn call(&self, _: &str, _: Value) -> kardia_core::Result<Value> {
+        Err(Error::msg("use the asynchronous form"))
+    }
+
+    fn call_async<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> futures::future::BoxFuture<'a, kardia_core::Result<Value>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(json!({ "waited": method, "args": args }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_wasm_guest_reaches_an_asynchronous_action() {
+    let dir = scratch("wasm-async-action");
+    let app = App::setup(WasmSource::new()).await;
+    // the host registers its own implementation, as the embedding host does
+    app.root
+        .plugin_def(
+            &PluginDef::new(|ctx, _| async move {
+                kardia_hmr::register_action(&ctx, "greeter", Waiting)?;
+                Ok(())
+            }),
+            json!({}),
+        )
+        .unwrap()
+        .settled()
+        .await
+        .unwrap();
+    // a guest whose call reaches it: the FFI callback must answer with what the
+    // action returned after its wait, not with a refusal
+    let caller =
+        forwarder(json!({ "plugin": { "inject": ["greeter"], "provide": ["copy"] } }), "(call $invoke @1 @3 @4)");
+    let entry = app.load(&write(&dir, "caller.wat", &caller), json!({})).await;
+    let failed = fiber(&entry).error().map(|error| error.to_string());
+    assert_eq!(fiber(&entry).state(), FiberState::Active, "{failed:?}");
+    assert_eq!(app.view("copy"), json!({ "waited": "hello", "args": [2] }));
+}

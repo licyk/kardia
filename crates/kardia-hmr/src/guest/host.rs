@@ -8,6 +8,55 @@ use serde_json::Value;
 use crate::guest::bridge::disposed;
 use crate::guest::{GuestMeta, GuestService, Slot};
 
+/// Runs an action that may be asynchronous for a caller that cannot wait.
+///
+/// A WASM import and a dylib's `extern "C"` symbol must return a number to the
+/// guest, so they cannot await. The instance keeps one thread for exactly this:
+/// the callback hands it the action and blocks for the answer, and that thread
+/// owns a runtime, so an asynchronous action's own timers fire. Calls are
+/// answered in order, which keeps one instance's replies deterministic.
+pub(crate) struct Awaiting(std::sync::mpsc::Sender<Ask>);
+
+struct Ask {
+    action: std::sync::Arc<dyn super::HostAction>,
+    method: String,
+    args: Value,
+    answer: std::sync::mpsc::Sender<Result<Value>>,
+}
+
+impl Awaiting {
+    pub(crate) fn start() -> Self {
+        let (queue, next) = std::sync::mpsc::channel::<Ask>();
+        let _ = crate::contained::spawn(
+            "guest-awaiting",
+            move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                while let Ok(ask) = next.recv() {
+                    let result = runtime.block_on(ask.action.call_async(&ask.method, ask.args));
+                    let _ = ask.answer.send(result);
+                }
+            },
+            |_| {},
+        );
+        Self(queue)
+    }
+
+    /// Runs `action` on the awaiting thread and waits for its answer.
+    pub(crate) fn run(
+        &self,
+        action: std::sync::Arc<dyn super::HostAction>,
+        method: &str,
+        args: Value,
+    ) -> Result<Value> {
+        let (answer, awaited) = std::sync::mpsc::channel();
+        let ask = Ask { action, method: method.to_string(), args, answer };
+        self.0.send(ask).map_err(|_| kardia_core::Error::msg("the awaiting thread is gone"))?;
+        awaited.recv().map_err(|_| kardia_core::Error::msg("the awaiting thread did not answer"))?
+    }
+}
+
 /// The host side of one guest instance: the fiber it runs in, and the host
 /// calls of the guest ABI (`log`, `provide`, `view`, `invoke`).
 pub struct GuestHost {
@@ -23,6 +72,8 @@ pub struct GuestHost {
     /// What the guest wrote: the result of the current export.
     #[cfg(any(feature = "wasm", feature = "dylib"))]
     pub(crate) output: Vec<u8>,
+    /// Set for the FFI backends, whose callbacks must answer synchronously.
+    pub(crate) awaiting: Option<std::sync::Arc<Awaiting>>,
 }
 
 impl GuestHost {
@@ -35,7 +86,15 @@ impl GuestHost {
             message: Vec::new(),
             #[cfg(any(feature = "wasm", feature = "dylib"))]
             output: Vec::new(),
+            awaiting: None,
         }
+    }
+
+    /// Answers host calls through `awaiting`, for a backend whose callback has
+    /// to return to the guest rather than wait on a future itself.
+    pub(crate) fn awaiting(mut self, awaiting: std::sync::Arc<Awaiting>) -> Self {
+        self.awaiting = Some(awaiting);
+        self
     }
 
     /// The context of the fiber running the guest; `None` while a module's
@@ -94,7 +153,13 @@ impl GuestHost {
             return service.call(method, args);
         }
         match ctx.get_as::<super::Registered>(key) {
-            Ok(registered) => registered.0.call(method, args),
+            // The FFI callbacks answer on a blocking thread that must return a
+            // number to the guest, so an action that waits on the host is run by
+            // the instance's awaiting thread and this one waits for its answer.
+            Ok(registered) => match &self.awaiting {
+                Some(awaiting) => awaiting.run(registered.0.clone(), method, args),
+                None => registered.0.call(method, args),
+            },
             // Neither layer has the key, so the message says what was looked for.
             Err(_) => Err(kardia_core::Error::msg(format!(
                 "no service \"{key}\": a guest provides none under that name, and the host registered no action there"

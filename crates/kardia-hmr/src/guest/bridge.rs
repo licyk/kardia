@@ -135,6 +135,10 @@ fn bridge(code: Arc<dyn GuestCode>, meta: Arc<GuestMeta>, imports: Value, check:
         async move {
             let slot = Arc::new(Slot::default());
             let host = GuestHost::new(Some(ctx.clone()), Arc::downgrade(&slot), expected.clone());
+            // The WASM and dylib callbacks must return to the guest, so an
+            // action that waits on the host is run on their awaiting thread.
+            #[cfg(any(feature = "wasm", feature = "dylib"))]
+            let host = host.awaiting(Arc::new(crate::guest::host::Awaiting::start()));
             let instance: Arc<dyn GuestInstance> = blocking(move || code.instantiate(host)).await?.into();
             #[cfg(feature = "process")]
             let handle = instance.handle();
