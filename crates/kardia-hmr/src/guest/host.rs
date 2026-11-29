@@ -15,8 +15,10 @@ use crate::guest::{GuestMeta, GuestService, Slot};
 /// the callback hands it the action and blocks for the answer, and that thread
 /// owns a runtime, so an asynchronous action's own timers fire. Calls are
 /// answered in order, which keeps one instance's replies deterministic.
+#[cfg(any(feature = "wasm", feature = "dylib"))]
 pub(crate) struct Awaiting(std::sync::mpsc::Sender<Ask>);
 
+#[cfg(any(feature = "wasm", feature = "dylib"))]
 struct Ask {
     action: std::sync::Arc<dyn super::HostAction>,
     method: String,
@@ -24,6 +26,7 @@ struct Ask {
     answer: std::sync::mpsc::Sender<Result<Value>>,
 }
 
+#[cfg(any(feature = "wasm", feature = "dylib"))]
 impl Awaiting {
     pub(crate) fn start() -> Self {
         let (queue, next) = std::sync::mpsc::channel::<Ask>();
@@ -73,6 +76,7 @@ pub struct GuestHost {
     #[cfg(any(feature = "wasm", feature = "dylib"))]
     pub(crate) output: Vec<u8>,
     /// Set for the FFI backends, whose callbacks must answer synchronously.
+    #[cfg(any(feature = "wasm", feature = "dylib"))]
     pub(crate) awaiting: Option<std::sync::Arc<Awaiting>>,
 }
 
@@ -86,12 +90,14 @@ impl GuestHost {
             message: Vec::new(),
             #[cfg(any(feature = "wasm", feature = "dylib"))]
             output: Vec::new(),
+            #[cfg(any(feature = "wasm", feature = "dylib"))]
             awaiting: None,
         }
     }
 
     /// Answers host calls through `awaiting`, for a backend whose callback has
     /// to return to the guest rather than wait on a future itself.
+    #[cfg(any(feature = "wasm", feature = "dylib"))]
     pub(crate) fn awaiting(mut self, awaiting: std::sync::Arc<Awaiting>) -> Self {
         self.awaiting = Some(awaiting);
         self
@@ -156,10 +162,13 @@ impl GuestHost {
             // The FFI callbacks answer on a blocking thread that must return a
             // number to the guest, so an action that waits on the host is run by
             // the instance's awaiting thread and this one waits for its answer.
+            #[cfg(any(feature = "wasm", feature = "dylib"))]
             Ok(registered) => match &self.awaiting {
                 Some(awaiting) => awaiting.run(registered.0.clone(), method, args),
                 None => registered.0.call(method, args),
             },
+            #[cfg(not(any(feature = "wasm", feature = "dylib")))]
+            Ok(registered) => registered.0.call(method, args),
             // Neither layer has the key, so the message says what was looked for.
             Err(_) => Err(kardia_core::Error::msg(format!(
                 "no service \"{key}\": a guest provides none under that name, and the host registered no action there"
