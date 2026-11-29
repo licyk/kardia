@@ -2,6 +2,7 @@
 
 mod arch;
 mod cli;
+mod dependencies;
 mod deps;
 mod git;
 mod graph;

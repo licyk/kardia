@@ -6,6 +6,11 @@
 //! version would keep pinning users to the old requirement. Tests, benches,
 //! examples and prose do not reach users and never trigger a release.
 //!
+//! A change to a published crate's third-party dependency, in the root
+//! manifest's `[workspace.dependencies]` or in `Cargo.lock`, reaches users of
+//! that crate without touching its directory, so it releases the crates that
+//! depend on it too.
+//!
 //! A minor or major release moves the requirement users write, so it releases
 //! the whole workspace: every published crate would otherwise keep asking for
 //! a version that does not exist.
@@ -15,9 +20,10 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, value};
 
+use crate::dependencies;
 use crate::git::git;
 use crate::graph::{Node, graph};
-use crate::version::{Level, Version};
+use crate::version::{Level, Version, read};
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
@@ -119,7 +125,7 @@ fn changed_packages(root: &Path, nodes: &[Node], since: Option<&str>) -> Result<
     };
     let range = format!("{base}..HEAD");
     let files = git(root, &["diff", "--name-only", &range, "--", "crates"])?;
-    let mut changed = BTreeMap::new();
+    let mut changed = dependencies::changes(root, nodes, &base)?;
     for file in files.lines().map(str::trim).filter(|line| !line.is_empty()) {
         // `crates/<directory>/<rest>`
         let mut parts = file.splitn(3, '/');
@@ -256,10 +262,6 @@ pub fn tag_name(root: &Path, date: &str, options: &Options) -> Result<String, St
         .map(|nth| format!("release-{date}-{nth}"))
         .find(|tag| !taken(tag))
         .ok_or_else(|| "cannot name a release tag".into())
-}
-
-fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// What the plan prints: the packages, why, and the versions they move to.
