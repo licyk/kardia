@@ -227,7 +227,7 @@ impl Include {
                     if let Some(applying) = applying {
                         applying.await;
                     }
-                    Ok(())
+                    Ok(Some(()))
                 }
                 .boxed(),
             )

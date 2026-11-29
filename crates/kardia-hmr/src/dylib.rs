@@ -50,6 +50,7 @@ fn open(path: &Path) -> Result<Symbols> {
             new: symbol(&library, "new")?,
             meta: symbol(&library, "meta")?,
             apply: symbol(&library, "apply")?,
+            reconfigure: optional(&library, "reconfigure"),
             call: symbol(&library, "call")?,
             dispose: symbol(&library, "dispose")?,
         }
@@ -70,6 +71,14 @@ unsafe fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T> {
     }
 }
 
+/// # Safety
+/// `T` is the symbol's type; a guest built before it existed simply lacks it.
+unsafe fn optional<T: Copy>(library: &Library, name: &str) -> Option<T> {
+    let found = unsafe { library.get::<T>(format!("kardia_{name}\0").as_bytes()) }
+        .or_else(|_| unsafe { library.get::<T>(format!("cordis_{name}\0").as_bytes()) });
+    found.ok().map(|symbol| *symbol)
+}
+
 type State = *mut c_void;
 
 #[derive(Clone, Copy)]
@@ -77,6 +86,9 @@ struct Symbols {
     new: unsafe extern "C" fn() -> State,
     meta: unsafe extern "C" fn(State, *const HostApi) -> i32,
     apply: unsafe extern "C" fn(State, *const HostApi, usize) -> i32,
+    /// Absent from a guest built before the export existed, which then takes the
+    /// restart path instead.
+    reconfigure: Option<unsafe extern "C" fn(State, *const HostApi, usize) -> i32>,
     call: unsafe extern "C" fn(State, *const HostApi, usize) -> i32,
     dispose: unsafe extern "C" fn(State, *const HostApi),
 }
@@ -134,6 +146,10 @@ impl CallLocked for DylibInstance {
             match export {
                 Export::Meta => (symbols.meta)(state, &api),
                 Export::Apply => (symbols.apply)(state, &api, len),
+                Export::Reconfigure => match symbols.reconfigure {
+                    Some(reconfigure) => (reconfigure)(state, &api, len),
+                    None => 1,
+                },
                 Export::Call => (symbols.call)(state, &api, len),
                 Export::Dispose => {
                     (symbols.dispose)(state, &api);

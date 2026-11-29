@@ -45,6 +45,19 @@ pub trait Guest: Sized + Send + Sync + 'static {
     fn dispose(self, host: &Host) {
         let _ = host;
     }
+
+    /// Takes a new configuration into an instance that is already running,
+    /// keeping its state, instead of being built again from `apply`.
+    ///
+    /// The default refuses, and the bridge then restarts the guest as it did
+    /// before the export existed. Since `&self` is shared with the calls that
+    /// may be in flight, an implementation that both reads and writes the
+    /// configuration keeps it behind a lock; the bridge runs this export
+    /// against the instance's lifecycle, never alongside a call.
+    fn reconfigure(&self, host: &Host, config: Self::Config) -> Result<()> {
+        let _ = (host, config);
+        Err(Error::msg("this guest cannot be reconfigured"))
+    }
 }
 
 /// A call to a service provided by the guest.

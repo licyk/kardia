@@ -218,7 +218,16 @@ impl Fiber {
         if let Some(resolved) = resolved
             && let Some(handled) = hooks.iter().find_map(|hook| hook.offer(&resolved))
         {
-            return Ok(handled);
+            // the hook may decline once it has run: the update then takes the
+            // restart path, so the configuration is never silently dropped
+            let fiber = self.clone();
+            return Ok(async move {
+                match handled.await? {
+                    Some(()) => Ok(()),
+                    None => fiber.restart().await,
+                }
+            }
+            .boxed());
         }
         Ok(self.restart())
     }

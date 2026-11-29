@@ -313,6 +313,20 @@ pub(crate) fn call_shared<G: Guest>(host: Host, len: usize, guest: &G) -> i32 {
     )
 }
 
+/// Carries a new configuration to an instance that is already running, so it
+/// keeps its state instead of being built again. A guest that does not take it
+/// answers with an error, and the bridge restarts it.
+pub(crate) fn reconfigure<G: Guest>(host: Host, len: usize, guest: &G) -> i32 {
+    finish(
+        &host,
+        guard(|| {
+            let input: Input = serde_json::from_slice(&host.raw_read(len))?;
+            guest.reconfigure(&host, decode(input.config)?)?;
+            Ok(None)
+        }),
+    )
+}
+
 pub(crate) fn dispose<G: Guest>(host: Host, slot: Option<G>) {
     if let Some(guest) = slot {
         // a panic is contained; the host has nothing to report it to
@@ -395,6 +409,17 @@ mod wasm {
         status
     }
 
+    pub fn wasm_reconfigure<G: Guest>(len: usize) -> i32 {
+        // the instance stays where it is: reconfiguring does not replace it
+        let slot = take::<G>();
+        let status = match slot.as_ref() {
+            Some(guest) => reconfigure::<G>(host(), len, guest),
+            None => 1,
+        };
+        put(slot);
+        status
+    }
+
     pub fn wasm_call<G: Guest>(len: usize) -> i32 {
         let mut slot = take::<G>();
         let status = call::<G>(host(), len, &mut slot);
@@ -437,6 +462,19 @@ mod dylib {
         unsafe {
             let host = Host::new(Arc::new(DylibHost { host: (*host).host, api: host }));
             apply::<G>(host, len, &mut *state.cast::<Option<G>>())
+        }
+    }
+
+    /// # Safety
+    /// As for [`dylib_apply`].
+    pub unsafe fn dylib_reconfigure<G: Guest>(state: State, host: *const HostApi, len: usize) -> i32 {
+        // SAFETY: as for `dylib_apply`; the instance is left in place.
+        unsafe {
+            let host = Host::new(Arc::new(DylibHost { host: (*host).host, api: host }));
+            match (*state.cast::<Option<G>>()).as_ref() {
+                Some(guest) => reconfigure::<G>(host, len, guest),
+                None => 1,
+            }
         }
     }
 

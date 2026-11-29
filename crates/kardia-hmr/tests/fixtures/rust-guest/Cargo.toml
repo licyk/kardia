@@ -33,5 +33,7 @@ v2 = []
 kardia-names = []
 # Declares a host action under `native`, so a test can reach an asynchronous one.
 native-action = []
+# A guest that declines a new configuration, so the restart path is testable.
+refuses-reconfigure = []
 
 [workspace]

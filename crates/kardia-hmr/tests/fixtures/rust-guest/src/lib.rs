@@ -26,6 +26,8 @@ pub struct Greeter {
     cancelled: AtomicU64,
     events: Arc<Mutex<Vec<(String, Value)>>>,
     detached: Option<Host>,
+    /// The configuration it was started with, and every later one it took.
+    config: Mutex<Value>,
 }
 
 impl Guest for Greeter {
@@ -40,6 +42,7 @@ impl Guest for Greeter {
     }
 
     fn apply(host: &Host, config: Value, imports: Map<String, Value>) -> Result<Self> {
+        let started = config.clone();
         let input = json!({ "config": config, "imports": imports });
         host.provide("greeter", &json!({ "version": VERSION, "input": input }))?;
         host.log(Level::Info, &format!("greeter {VERSION} applied"));
@@ -49,6 +52,7 @@ impl Guest for Greeter {
             cancelled: AtomicU64::new(0),
             events: Arc::default(),
             detached: Some(host.detached()),
+            config: Mutex::new(started),
         })
     }
 
@@ -111,6 +115,17 @@ impl Guest for Greeter {
             }
             _ => Ok(json!({ "version": VERSION, "calls": calls, "request": request })),
         }
+    }
+
+    fn reconfigure(&self, host: &Host, config: Self::Config) -> Result<()> {
+        // A guest built with `refuses-reconfigure` declines, so a test can see
+        // the bridge fall back to restarting it.
+        if cfg!(feature = "refuses-reconfigure") {
+            return Err(Error::msg("this greeter refuses"));
+        }
+        *self.config.lock().unwrap() = config;
+        host.log(Level::Info, "greeter reconfigured");
+        Ok(())
     }
 
     fn dispose(self, host: &Host) {

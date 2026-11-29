@@ -124,7 +124,9 @@ impl WasmInstance {
         };
         let called = match export {
             Export::Meta => typed::<(), i32>(func, store, &name)?.call(&mut *store, ()),
-            Export::Apply | Export::Call => typed::<i32, i32>(func, store, &name)?.call(&mut *store, len),
+            Export::Apply | Export::Reconfigure | Export::Call => {
+                typed::<i32, i32>(func, store, &name)?.call(&mut *store, len)
+            }
             Export::Dispose => func.typed::<(), ()>(&*store).map_err(wasm_error)?.call(&mut *store, ()).map(|()| 0),
         };
         called.map_err(|error| {

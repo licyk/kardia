@@ -22,7 +22,7 @@ pub fn group_plugin() -> PluginDef {
             Some(
                 async move {
                     group.update(config).await;
-                    Ok(())
+                    Ok(Some(()))
                 }
                 .boxed(),
             )

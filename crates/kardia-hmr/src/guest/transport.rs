@@ -20,16 +20,20 @@ use crate::process::GuestHandle;
 pub enum Export {
     Meta,
     Apply,
+    /// Carries a new `{config, imports}` to an instance that is already
+    /// running, so it keeps its state instead of being built again.
+    Reconfigure,
     Call,
     Dispose,
 }
 
 impl Export {
-    /// The export's name: `meta`, `apply`, `call` or `dispose`.
+    /// The export's name: `meta`, `apply`, `reconfigure`, `call` or `dispose`.
     pub fn name(self) -> &'static str {
         match self {
             Export::Meta => "meta",
             Export::Apply => "apply",
+            Export::Reconfigure => "reconfigure",
             Export::Call => "call",
             Export::Dispose => "dispose",
         }

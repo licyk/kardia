@@ -59,6 +59,10 @@ fn serve_v1<G: Guest>(stdin: SharedReader, first: Value) {
         let status = match export.as_str() {
             "meta" => crate::ffi::meta::<G>(host.clone()),
             "apply" => crate::ffi::apply::<G>(host.clone(), len, &mut slot),
+            "reconfigure" => match slot.as_ref() {
+                Some(guest) => crate::ffi::reconfigure::<G>(host.clone(), len, guest),
+                None => 1,
+            },
             "call" => crate::ffi::call::<G>(host.clone(), len, &mut slot),
             "dispose" => {
                 crate::ffi::dispose::<G>(host.clone(), slot.take());
@@ -155,6 +159,10 @@ fn serve_v3<G: Guest>(stdin: SharedReader) {
                 let status = match export.as_str() {
                     "meta" => crate::ffi::meta::<G>(host.clone()),
                     "apply" => crate::ffi::apply::<G>(host.clone(), len, &mut slot),
+                    "reconfigure" => match slot.as_ref() {
+                        Some(guest) => crate::ffi::reconfigure::<G>(host.clone(), len, guest),
+                        None => 1,
+                    },
                     _ => 1,
                 };
                 *instance.lock().unwrap() = slot.map(Arc::new);

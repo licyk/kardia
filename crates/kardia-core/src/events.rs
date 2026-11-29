@@ -379,7 +379,9 @@ impl Event for ServiceChanged {
     }
 }
 
-type AcceptFn = Box<dyn Fn(&ErasedConfig) -> Option<BoxFuture<'static, Result<()>>> + Send + Sync>;
+/// The hook's completion: `None` declines the update after all, and the fiber
+/// restarts instead.
+type AcceptFn = Box<dyn Fn(&ErasedConfig) -> Option<BoxFuture<'static, Result<Option<()>>>> + Send + Sync>;
 
 pub(crate) struct UpdateHook {
     removed: AtomicBool,
@@ -387,8 +389,9 @@ pub(crate) struct UpdateHook {
 }
 
 impl UpdateHook {
-    /// `Some` if the hook takes the update over, with its completion.
-    pub(crate) fn offer(&self, config: &ErasedConfig) -> Option<BoxFuture<'static, Result<()>>> {
+    /// `Some` if the hook takes the update over, with its completion; that
+    /// completion may itself decline, and the fiber then restarts.
+    pub(crate) fn offer(&self, config: &ErasedConfig) -> Option<BoxFuture<'static, Result<Option<()>>>> {
         if self.removed.load(Ordering::Acquire) { None } else { (self.accept)(config) }
     }
 }
@@ -404,14 +407,14 @@ impl Context {
     /// The hook sees the decoded configuration; it is skipped if `C` does
     /// not match the plugin's configuration type.
     pub fn on_update<C: Any>(&self, accept: impl Fn(&C) -> bool + Send + Sync + 'static) -> Result<EffectHandle> {
-        self.on_update_with(move |config: &C| accept(config).then(|| futures::future::ready(Ok(())).boxed()))
+        self.on_update_with(move |config: &C| accept(config).then(|| futures::future::ready(Ok(Some(()))).boxed()))
     }
 
     /// Like [`Context::on_update`]; a hook taking the update over returns
     /// the future that `update` resolves with.
     pub fn on_update_with<C: Any>(
         &self,
-        accept: impl Fn(&C) -> Option<BoxFuture<'static, Result<()>>> + Send + Sync + 'static,
+        accept: impl Fn(&C) -> Option<BoxFuture<'static, Result<Option<()>>>> + Send + Sync + 'static,
     ) -> Result<EffectHandle> {
         let hook = Arc::new(UpdateHook {
             removed: AtomicBool::new(false),

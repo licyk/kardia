@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
+use futures::FutureExt;
 use kardia_core::{Context, Disposer, Error, Inject, PluginDef, Result};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -131,6 +132,9 @@ fn bridge(code: Arc<dyn GuestCode>, meta: Arc<GuestMeta>, imports: Value, check:
     let expected = meta.clone();
     let def = PluginDef::new(move |ctx, config| {
         let (code, expected) = (code.clone(), expected.clone());
+        // the values the fiber was started with: an update may change the
+        // configuration, never these
+        let started = imports.clone();
         let input = json!({ "config": config, "imports": imports });
         async move {
             let slot = Arc::new(Slot::default());
@@ -154,7 +158,9 @@ fn bridge(code: Arc<dyn GuestCode>, meta: Arc<GuestMeta>, imports: Value, check:
                 blocking(move || check_meta(&running, &expected)).await?;
             }
             let input = serde_json::to_vec(&input)?;
-            blocking(move || run(&slot, &instance, Export::Apply, input, &CallControl::default())).await?;
+            let (applying, started_instance) = (slot.clone(), instance.clone());
+            blocking(move || run(&applying, &started_instance, Export::Apply, input, &CallControl::default())).await?;
+            reconfigure_with(&ctx, &slot, instance.clone(), started)?;
             #[cfg(feature = "process")]
             if let Some(handle) = handle {
                 watch_exit(&ctx, handle)?;
@@ -168,6 +174,35 @@ fn bridge(code: Arc<dyn GuestCode>, meta: Arc<GuestMeta>, imports: Value, check:
         Some(name) => def.name(name),
         None => def,
     }
+}
+
+/// Lets a running instance take a new configuration, so a settings change does
+/// not cost it its state.
+///
+/// The hook hands the update to `Export::Reconfigure`. A guest that refuses, or
+/// whose transport cannot answer it, is not an error: the hook declines the
+/// update, and `kardia-loader` then restarts the fiber the way it always did.
+fn reconfigure_with(ctx: &Context, slot: &Arc<Slot>, instance: Arc<dyn GuestInstance>, imports: Value) -> Result<()> {
+    let updating = slot.clone();
+    ctx.on_update_with::<Value>(move |config| {
+        let (slot, instance, imports) = (updating.clone(), instance.clone(), imports.clone());
+        let input = json!({ "config": config, "imports": imports });
+        let Ok(bytes) = serde_json::to_vec(&input) else { return None };
+        Some(
+            async move {
+                // A refusal must leave the update unclaimed (`None` above), not
+                // fail it: the guest is fine, it simply cannot take this, and the
+                // loader then restarts the fiber the way it always did.
+                let answered =
+                    blocking(move || run(&slot, &instance, Export::Reconfigure, bytes, &CallControl::default())).await;
+                // declining, not failing: the guest is intact, it simply cannot
+                // take this configuration, and the fiber then restarts
+                Ok(answered.ok().map(|_| ()))
+            }
+            .boxed(),
+        )
+    })
+    .map(|_| ())
 }
 
 /// Disposes the instance when the fiber is disposed.

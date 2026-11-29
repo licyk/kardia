@@ -47,6 +47,7 @@ pub fn artifact(version: &str, kind: Kind) -> PathBuf {
     match version {
         "v2" => build.args(["--features", "v2"]),
         "native" => build.args(["--features", "native-action"]),
+        "refuses" => build.args(["--features", "refuses-reconfigure"]),
         "kardia-names" => build.args(["--features", "kardia-names"]),
         _ => &mut build,
     };

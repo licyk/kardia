@@ -299,6 +299,23 @@ Where an asynchronous action runs depends on the transport, and all three answer
 
 A cancellation ends the wait with the export it belongs to, so an action never runs past the deadline that killed the guest.
 
+### Reconfiguring in place [#reconfigure]
+
+A settings change is not a reason to lose an instance. The bridge registers an update hook, so when a fiber's configuration changes the instance is offered `Export::Reconfigure` with the same `{config, imports}` shape `apply` took, and keeps running with the new configuration:
+
+```rust
+impl Guest for Greeter {
+    fn reconfigure(&self, host: &Host, config: Self::Config) -> Result<()> {
+        *self.config.lock().unwrap() = config;   // state kept, not rebuilt
+        Ok(())
+    }
+}
+```
+
+`reconfigure` takes `&self`: under `kardia-guest/3` the instance is shared and calls overlap, so a guest that both reads and writes its configuration keeps it behind a lock. The bridge runs the export against the instance's lifecycle, never alongside a `call`.
+
+The `imports` are the ones the fiber was started with; an update changes the configuration only. A guest that does not implement `reconfigure` — or refuses — declines the update, and the fiber then restarts exactly as it did before the export existed. Nothing an existing guest does becomes wrong: an unknown export already answers with a status that says so.
+
 ### Building [#build]
 
 The same source builds a WebAssembly or a dynamic-library guest. `export!` emits the WASM exports on `wasm32` and the C symbols elsewhere:
@@ -439,7 +456,7 @@ A process guest exchanges one JSON object per line over its stdin and stdout (st
 
 | Direction | Message | Meaning |
 |---|---|---|
-| host → guest | `{ export, input }` | one export: `export` is `meta`, `apply`, `call` or `dispose`; `input` is the message (`null` when empty) |
+| host → guest | `{ export, input }` | one export: `export` is `meta`, `apply`, `reconfigure`, `call` or `dispose`; `input` is the message (`null` when empty) |
 | guest → host | `{ call: "log", level, text }` | log; no answer |
 | guest → host | `{ call: "provide", key, value }` | answered with `{ result }` or `{ error }` (an undeclared `key` is an error) |
 | guest → host | `{ call: "view", key }` | answered with `{ result }` or `{ error }` |
@@ -458,7 +475,7 @@ A process guest exchanges one JSON object per line over its stdin and stdout (st
 
 | Change | Meaning |
 |---|---|
-| exports in flight together | the host sends a `call` without waiting for the one before; `output` and `done` still belong to their `id`. So **several `call` exports of one instance run at the same time**; `meta`, `apply` and `dispose` still run alone |
+| exports in flight together | the host sends a `call` without waiting for the one before; `output` and `done` still belong to their `id`. So **several `call` exports of one instance run at the same time**; `meta`, `apply`, `reconfigure` and `dispose` still run alone |
 | host calls carry a `seq` | a guest's `provide`, `view` and `invoke` carry a `seq` the guest chooses, answered with `{ seq, result }` or `{ seq, error }`. The host answers them on a thread of its own, so several may be in flight and **none has to belong to an export**: a guest may keep a host handle from `apply` and call the host from any thread at any time |
 | events to the guest | the host may send `{ event: name, payload }` at any moment; the guest receives it without waiting for an export to end |
 | cancellation and pings | as in version 2 |

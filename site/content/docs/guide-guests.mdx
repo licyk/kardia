@@ -299,6 +299,23 @@ impl HostAction for Sessions {
 
 取消会随着所属导出一起结束这次等待，因此方法不会越过杀死访客的那个截止时间继续运行。
 
+### 原地重配置 [#reconfigure]
+
+设置变更不该让实例丢失状态。桥会注册更新钩子，因此纤程的配置发生变化时，实例会收到 `Export::Reconfigure`，输入与 `apply` 相同的 `{config, imports}`，并带着新配置继续运行：
+
+```rust
+impl Guest for Greeter {
+    fn reconfigure(&self, host: &Host, config: Self::Config) -> Result<()> {
+        *self.config.lock().unwrap() = config;   // 保留状态，不重建
+        Ok(())
+    }
+}
+```
+
+`reconfigure` 取 `&self`：`kardia-guest/3` 下实例是共享的、调用会重叠，因此同时读写配置的访客应把它放在锁后面。桥会让这个导出与实例的生命周期互斥执行，绝不会与 `call` 并行。
+
+`imports` 始终是纤程启动时的那一份；更新只改变配置。未实现或拒绝 `reconfigure` 的访客会拒绝这次更新，纤程随后按该导出存在之前的方式重启。现有访客的行为不会变得不正确：未知导出本来就会以一个表示"不支持"的状态回答。
+
 ### 构建 [#build]
 
 同一份源码既可构建为 WebAssembly 访客，也可构建为动态库访客。`export!` 在 `wasm32` 上生成 WASM 导出，在其他平台上生成 C 符号：
@@ -439,7 +456,7 @@ kardia-hmr 启动的线程（进程访客的 `guest-stdin`、`guest-stdout`、`g
 
 | 方向 | 消息 | 含义 |
 |---|---|---|
-| 宿主 → 访客 | `{ export, input }` | 一次导出：`export` 为 `meta`、`apply`、`call`、`dispose` 之一；`input` 是消息（为空时为 `null`） |
+| 宿主 → 访客 | `{ export, input }` | 一次导出：`export` 为 `meta`、`apply`、`reconfigure`、`call`、`dispose` 之一；`input` 是消息（为空时为 `null`） |
 | 访客 → 宿主 | `{ call: "log", level, text }` | 记录日志；无应答 |
 | 访客 → 宿主 | `{ call: "provide", key, value }` | 以 `{ result }` 或 `{ error }` 应答（未声明的 `key` 是错误） |
 | 访客 → 宿主 | `{ call: "view", key }` | 以 `{ result }` 或 `{ error }` 应答 |
@@ -458,7 +475,7 @@ kardia-hmr 启动的线程（进程访客的 `guest-stdin`、`guest-stdout`、`g
 
 | 变化 | 含义 |
 |---|---|
-| 导入可以同时在途 | 宿主发出一个 `call` 后不必等它结束就可以发下一个；`output` 与 `done` 仍按 `id` 关联。因此**同一个访客实例的多个 `call` 并发执行**。`meta`、`apply`、`dispose` 仍然独占执行 |
+| 导入可以同时在途 | 宿主发出一个 `call` 后不必等它结束就可以发下一个；`output` 与 `done` 仍按 `id` 关联。因此**同一个访客实例的多个 `call` 并发执行**。`meta`、`apply`、`reconfigure`、`dispose` 仍然独占执行 |
 | 宿主调用带 `seq` | 访客到宿主的 `provide`、`view`、`invoke` 带一个访客自己分配的 `seq`，宿主以 `{ seq, result }` 或 `{ seq, error }` 应答。宿主在自己的读线程上处理宿主调用，所以多条可以交叉在途，而且**不要求属于任何导出**——访客可以在 `apply` 之后保留一个宿主句柄，从任何线程、任何时刻调用宿主 |
 | 宿主到访客的事件 | 宿主随时可以发送 `{ event: name, payload }`；访客立即收到，不必等某个导出结束 |
 | 取消与 ping | 与版本 2 相同 |

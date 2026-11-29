@@ -20,6 +20,11 @@ macro_rules! export {
             }
 
             #[unsafe(no_mangle)]
+            pub extern "C" fn cordis_reconfigure(len: usize) -> i32 {
+                $crate::__private::wasm_reconfigure::<$guest>(len)
+            }
+
+            #[unsafe(no_mangle)]
             pub extern "C" fn cordis_call(len: usize) -> i32 {
                 $crate::__private::wasm_call::<$guest>(len)
             }
@@ -38,6 +43,11 @@ macro_rules! export {
             #[unsafe(no_mangle)]
             pub extern "C" fn kardia_apply(len: usize) -> i32 {
                 cordis_apply(len)
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn kardia_reconfigure(len: usize) -> i32 {
+                cordis_reconfigure(len)
             }
 
             #[unsafe(no_mangle)]
@@ -76,6 +86,15 @@ macro_rules! export {
 
             /// # Safety
             /// Called by the host only.
+            /// # Safety
+            /// Called by the host only.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn cordis_reconfigure(state: State, host: *const HostApi, len: usize) -> i32 {
+                unsafe { $crate::__private::dylib_reconfigure::<$guest>(state, host, len) }
+            }
+
+            /// # Safety
+            /// Called by the host only.
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn cordis_call(state: State, host: *const HostApi, len: usize) -> i32 {
                 unsafe { $crate::__private::dylib_call::<$guest>(state, host, len) }
@@ -107,6 +126,15 @@ macro_rules! export {
             #[unsafe(no_mangle)]
             pub unsafe extern "C" fn kardia_apply(state: State, host: *const HostApi, len: usize) -> i32 {
                 unsafe { cordis_apply(state, host, len) }
+            }
+
+            /// # Safety
+            /// Called by the host only.
+            /// # Safety
+            /// Called by the host only.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn kardia_reconfigure(state: State, host: *const HostApi, len: usize) -> i32 {
+                unsafe { cordis_reconfigure(state, host, len) }
             }
 
             /// # Safety

@@ -298,3 +298,44 @@ async fn a_dylib_guest_reaches_an_asynchronous_action() {
     let request = json!({ "key": "native", "method": "hello", "args": 2 });
     assert_eq!(greeter.call("invoke", request).unwrap(), json!({ "waited": "hello", "args": 2 }));
 }
+
+#[tokio::test]
+async fn a_configuration_change_keeps_a_guest_that_takes_it() {
+    let dir = scratch("dylib-reconfigure");
+    let app = App::setup(DylibSource).await;
+    let entry = app.load(&dylib(&dir, "v1"), json!({ "name": "alice" })).await;
+    let greeter = app.service("greeter");
+    // a call proves the instance is running, and its count is what a restart
+    // would reset
+    assert_eq!(greeter.call("hello", json!(null)).unwrap()["calls"], 1);
+
+    let options = json!({ "config": { "name": "bob" } });
+    let fiber_entry = fiber(&entry);
+    fiber_entry.update(json!({ "name": "bob" })).unwrap().await.unwrap();
+    app.loader.settled().await;
+
+    // the instance kept its state: the count goes on from where it was
+    let after = app.service("greeter");
+    let logs = app.logs();
+    assert_eq!(after.call("hello", json!(null)).unwrap()["calls"], 2, "not rebuilt; logs: {logs:?}");
+    let _ = options;
+}
+
+#[tokio::test]
+async fn a_configuration_a_guest_refuses_restarts_it() {
+    let dir = scratch("dylib-refuses");
+    let app = App::setup(DylibSource).await;
+    let entry = app.load(&dylib(&dir, "refuses"), json!({ "name": "alice" })).await;
+    let greeter = app.service("greeter");
+    assert_eq!(greeter.call("hello", json!(null)).unwrap()["calls"], 1);
+    let started = app.logs().len();
+
+    fiber(&entry).update(json!({ "name": "bob" })).unwrap().await.unwrap();
+    app.loader.settled().await;
+
+    // the guest declined, so the fiber was restarted: the count starts again,
+    // and the configuration was not silently dropped
+    let after = app.service("greeter");
+    assert_eq!(after.call("hello", json!(null)).unwrap()["calls"], 1, "the instance was rebuilt");
+    assert!(app.logs()[started..].iter().any(|line| line.contains("disposed")), "{:?}", app.logs());
+}
