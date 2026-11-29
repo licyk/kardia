@@ -320,12 +320,14 @@ let answer = ctx.bail(&Query("version"));      // Some(Some("1.2.0"))
 
 | 模式 | 发生 panic 的监听器 |
 |---|---|
-| `emit` | 被记录（`panicked: <message>`）；其余监听器照常运行 |
-| `bail` | 被记录，并视为未中止；其余监听器照常运行。`bail` 只启动、不等待的异步监听器在 panic 时被记录 |
+| `emit` | `Event::on_listener_panic` 收到监听器的上下文和错误，其余监听器照常运行 |
+| `bail` | 同一钩子收到错误，派发继续，直到同步监听器返回中止结果 |
 | `serial` | 中止派发：`serial` 返回带该 panic 的 `Err(..)`，后面的监听器不再运行 |
 | `parallel` | 是 `AggregateError` 中的一个失败；其余监听器照常运行 |
 
 监听器自己返回的 `Err(..)` 是一个回答，而不是失败：它会中止 `bail` 和 `serial`，二者以 `Some(Err(..))` 返回它。
+
+事件钩子默认使用接收方纤程的日志器记录错误。事件类型可以覆盖钩子，把故障交给宿主监督器。宿主的进程级 panic hook 可以在决定终止进程前查询 `kardia_core::is_listener_panic_contained()`。同步调用、构造异步监听器的 future 和该 future 的每次轮询均在此捕获范围内。
 
 与 Cordis 不同，`emit` 不会让失败的监听器中止派发，也没有通用的 `waterfall`：Cordis 基于 waterfall 事件构建的扩展点在 kardia 中是类型化的钩子（见下文）。
 

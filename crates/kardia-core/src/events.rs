@@ -1,8 +1,10 @@
 use std::any::{Any, TypeId, type_name};
-use std::future::Future;
+use std::cell::Cell;
+use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
@@ -25,6 +27,16 @@ pub trait Event: Any + Send + Sync {
     /// Whether a listener registered in `listener` receives this event.
     fn filter(&self, _listener: &Context) -> bool {
         true
+    }
+
+    /// Handles an unwind from this event's `emit` or `bail` listener. The
+    /// default logs it under the registering fiber. A host can instead hand
+    /// the error to its supervisor. Awaited dispatches return their errors.
+    fn on_listener_panic(listener: &Context, error: Error)
+    where
+        Self: Sized,
+    {
+        listener.logger().log_error(&error);
     }
 }
 
@@ -84,9 +96,61 @@ pub(crate) struct ListenerEntry {
 }
 
 impl ListenerEntry {
-    fn callback<E: Event>(&self) -> &Callback<E> {
-        self.callback.downcast_ref().expect("listener registered for this event type")
+    fn invoke<E: Event>(&self, event: &E) -> Invocation<E::Output> {
+        let callback = self.callback.downcast_ref::<Callback<E>>().expect("listener registered for this event type");
+        match callback {
+            Callback::Sync(listener) => Invocation::Ready(catch_listener(self.fiber, || listener(event))),
+            Callback::Async(listener) => match catch_listener(self.fiber, || listener(event)) {
+                Ok(future) => Invocation::Pending(self.fiber, future),
+                Err(error) => Invocation::Ready(Err(error)),
+            },
+        }
     }
+
+    fn report<E: Event>(&self, root: &Arc<RootInner>, error: Error) {
+        let listener = Context { root: root.clone(), fiber: self.fiber, scope: self.scope.clone() };
+        if let Err(handler_error) = catch_listener(self.fiber, || E::on_listener_panic(&listener, error)) {
+            listener.logger().log_error(&handler_error);
+        }
+    }
+}
+
+enum Invocation<T> {
+    Ready(Result<T>),
+    Pending(FiberId, BoxFuture<'static, T>),
+}
+
+impl<T> Invocation<T> {
+    async fn resolve(self) -> Result<T> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Pending(fiber, mut future) => {
+                poll_fn(|cx| match catch_listener(fiber, || future.as_mut().poll(cx)) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(error) => Poll::Ready(Err(error)),
+                })
+                .await
+            }
+        }
+    }
+}
+
+thread_local! {
+    static IN_LISTENER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether an event listener unwind on this thread has a Kardia catch
+/// boundary. An embedding host can let the panic unwind in its process-wide
+/// panic hook. For async listeners this covers construction and each poll.
+pub fn is_listener_panic_contained() -> bool {
+    IN_LISTENER.get()
+}
+
+fn catch_listener<T>(fiber: FiberId, call: impl FnOnce() -> T) -> Result<T> {
+    let nested = IN_LISTENER.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(call));
+    IN_LISTENER.set(nested);
+    result.map_err(|panic| Error::from_panic_at(Some(fiber), panic))
 }
 
 /// A deferred dispatch of an internal event, built after the critical section.
@@ -122,7 +186,7 @@ impl Context {
     }
 
     /// Registers an asynchronous listener. `emit` and `bail` start it
-    /// without waiting (a panic is logged); `serial` and `parallel` await it.
+    /// without waiting (a panic reaches [`Event::on_listener_panic`]); `serial` and `parallel` await it.
     pub fn on_async<E, F, Fut>(&self, listener: F) -> Result<EffectHandle>
     where
         E: Event,
@@ -152,38 +216,35 @@ impl Context {
     }
 
     /// Calls every listener; asynchronous ones are started, not awaited.
-    /// A panicking listener is logged and the rest still run.
+    /// A panicking listener is reported to [`Event::on_listener_panic`] and the rest still run.
     pub fn emit<E: Event>(&self, event: &E) {
-        for entry in self.listeners_for(event) {
-            if entry.removed.load(Ordering::Acquire) {
-                continue;
-            }
-            match entry.callback::<E>() {
-                Callback::Sync(listener) => {
-                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| listener(event))) {
-                        self.logger().log_error(&Error::from_panic_at(Some(entry.fiber), panic));
-                    }
-                }
-                Callback::Async(listener) => self.spawn_logged(listener(event)),
-            }
-        }
+        self.dispatch(event, false);
     }
 
     /// Calls synchronous listeners until one returns a bailing result;
     /// asynchronous ones are started, not awaited. A panicking listener is
-    /// logged and counts as not bailing.
+    /// reported to [`Event::on_listener_panic`] and counts as not bailing.
     pub fn bail<E: Event>(&self, event: &E) -> Option<E::Output> {
+        self.dispatch(event, true)
+    }
+
+    fn dispatch<E: Event>(&self, event: &E, bail: bool) -> Option<E::Output> {
         for entry in self.listeners_for(event) {
             if entry.removed.load(Ordering::Acquire) {
                 continue;
             }
-            match entry.callback::<E>() {
-                Callback::Sync(listener) => match catch_unwind(AssertUnwindSafe(|| listener(event))) {
-                    Ok(result) if result.is_bailed() => return Some(result),
-                    Ok(_) => {}
-                    Err(panic) => self.logger().log_error(&Error::from_panic_at(Some(entry.fiber), panic)),
-                },
-                Callback::Async(listener) => self.spawn_logged(listener(event)),
+            match entry.invoke(event) {
+                Invocation::Ready(Ok(output)) if bail && output.is_bailed() => return Some(output),
+                Invocation::Ready(Ok(_)) => {}
+                Invocation::Ready(Err(error)) => entry.report::<E>(&self.root, error),
+                pending @ Invocation::Pending(..) => {
+                    let root = self.root.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = pending.resolve().await {
+                            entry.report::<E>(&root, error);
+                        }
+                    });
+                }
             }
         }
         None
@@ -196,11 +257,7 @@ impl Context {
             if entry.removed.load(Ordering::Acquire) {
                 continue;
             }
-            let result = match entry.callback::<E>() {
-                Callback::Sync(listener) => catch_unwind(AssertUnwindSafe(|| listener(event))),
-                Callback::Async(listener) => AssertUnwindSafe(listener(event)).catch_unwind().await,
-            };
-            let result = result.map_err(|panic| Error::from_panic_at(Some(entry.fiber), panic))?;
+            let result = entry.invoke(event).resolve().await?;
             if result.is_bailed() {
                 return Ok(Some(result));
             }
@@ -212,25 +269,9 @@ impl Context {
     pub async fn parallel<E: Event>(&self, event: &E) -> Result<(), AggregateError> {
         let mut tasks = Vec::new();
         for entry in self.listeners_for(event) {
-            if entry.removed.load(Ordering::Acquire) {
-                continue;
+            if !entry.removed.load(Ordering::Acquire) {
+                tasks.push(entry.invoke(event).resolve());
             }
-            let task = match entry.callback::<E>() {
-                Callback::Sync(listener) => {
-                    let result = catch_unwind(AssertUnwindSafe(|| listener(event)));
-                    let fiber = entry.fiber;
-                    futures::future::ready(result.map_err(move |panic| Error::from_panic_at(Some(fiber), panic)))
-                        .boxed()
-                }
-                Callback::Async(listener) => {
-                    let fiber = entry.fiber;
-                    AssertUnwindSafe(listener(event))
-                        .catch_unwind()
-                        .map(move |r| r.map_err(move |panic| Error::from_panic_at(Some(fiber), panic)))
-                        .boxed()
-                }
-            };
-            tasks.push(task);
         }
         let errors: Vec<Error> = join_all(tasks)
             .await
@@ -289,15 +330,6 @@ impl Context {
             });
             Ok(())
         })
-    }
-
-    fn spawn_logged<T: Send + 'static>(&self, listener: BoxFuture<'static, T>) {
-        let logger = self.logger();
-        tokio::spawn(async move {
-            if let Err(panic) = AssertUnwindSafe(listener).catch_unwind().await {
-                logger.log_error(&Error::from_panic(panic));
-            }
-        });
     }
 
     fn listeners_for<E: Event>(&self, event: &E) -> Vec<Arc<ListenerEntry>> {

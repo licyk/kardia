@@ -320,12 +320,14 @@ A listener that panics, synchronous or asynchronous, never takes the dispatching
 
 | Mode | A panicking listener |
 |---|---|
-| `emit` | is logged (`panicked: <message>`); the rest still run |
-| `bail` | is logged and counts as not bailing; the rest still run. An asynchronous one, which `bail` only starts, is logged when it panics |
+| `emit` | `Event::on_listener_panic` receives the listener's context and error. The remaining listeners run. |
+| `bail` | The same hook receives the error. Dispatch continues until a synchronous listener returns a bailing result. |
 | `serial` | stops the dispatch: `serial` returns `Err(..)` with the panic, and later listeners do not run |
 | `parallel` | is one of the failures in the `AggregateError`; the rest still run |
 
 A listener's own `Err(..)` result is an answer, not a failure: it bails `bail` and `serial`, which return it as `Some(Err(..))`.
+
+The event hook logs the error under the listener's fiber by default. An event type can override it to report the failure to the host's supervisor. A process panic hook can check `kardia_core::is_listener_panic_contained()` before deciding to abort. This covers synchronous invocation, construction of an asynchronous listener's future, and each poll of that future.
 
 Unlike Cordis, `emit` does not let a failing listener abort the dispatch, and there is no generic `waterfall`: extension points that Cordis builds on waterfall events are typed hooks (below).
 
