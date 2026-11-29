@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{App, Kind, fiber, install, scratch};
-use kardia_core::{Context, Fiber, FiberState, Svc};
+use kardia_core::{Context, Fiber, FiberState, PluginDef, Svc};
 use kardia_hmr::{
     ExitCause, GuestCommand, GuestExited, GuestFailure, GuestFailureKind, GuestMeta, GuestProcess, GuestService,
     GuestStarted, ProcessGuest, ProcessSource, Spawner, StdSpawner, is_panic_contained,
@@ -458,4 +458,52 @@ async fn a_panic_in_an_io_thread_kills_the_guest_with_the_panic_as_its_reason() 
         let error = greeter.call("hello", json!(null)).unwrap_err();
         assert!(GuestFailure::of(&error).is_some(), "{error}");
     }
+}
+
+/// A host action that never answers: what a cancellation has to end.
+struct Never;
+
+impl kardia_hmr::HostAction for Never {
+    fn call(&self, _: &str, _: Value) -> kardia_core::Result<Value> {
+        Err(kardia_core::Error::msg("use the asynchronous form"))
+    }
+
+    fn call_async<'a>(&'a self, _: &'a str, _: Value) -> futures::future::BoxFuture<'a, kardia_core::Result<Value>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_call_stops_waiting_for_the_action_it_asked_for() {
+    let dir = scratch("process-cancel-action");
+    let root = Context::new();
+    root.plugin_def(
+        &PluginDef::new(|ctx, _| async move {
+            kardia_hmr::register_action(&ctx, "host", Never)?;
+            Ok(())
+        }),
+        json!({}),
+    )
+    .unwrap()
+    .settled()
+    .await
+    .unwrap();
+    let (_fiber, greeter) = start(&root, &ProcessGuest::new(GuestCommand::new(executable(&dir)))).await;
+    // The guest asks the host for an action that never answers, and the caller
+    // gives up. The wait must end with that cancellation: the action must not
+    // run past the export it belongs to.
+    let asking = json!({ "key": "host", "method": "wait", "args": {} });
+    let call = tokio::spawn(greeter.call_async("invoke", asking, None));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.abort();
+    let answered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = greeter.call("pid", json!(null)) {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(answered.is_ok(), "the instance must still answer after a call was dropped");
 }
