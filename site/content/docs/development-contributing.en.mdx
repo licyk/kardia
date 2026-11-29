@@ -108,6 +108,7 @@ A newer push cancels an older CI run of the same branch or pull request. Tags ne
 Each crate carries its own version, `version` under its `[package]`, and the `kardia-*` entries of `[workspace.dependencies]` in the root `Cargo.toml` name the lower bound they are published with. A release bumps only the crates that need a new version:
 
 - a crate whose sources or manifest changed since the last release;
+- a crate that publishes a dependency whose requirement moved in `[workspace.dependencies]` or whose locked version moved in `Cargo.lock`;
 - every published crate that depends on one of them, since a dependent that kept its old version would keep users on the old requirement of the changed crate.
 
 Tests, benches, examples and prose never reach a user of a crate and never trigger a release. The published requirement is a caret range, so a patch release stays compatible with what is already on crates.io: `kardia-timer` 0.6.0 accepts 0.6.1 of `kardia-core` without needing a version of its own beyond the one its own change asks for.

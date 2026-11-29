@@ -202,7 +202,7 @@ Create a `cdylib` crate that depends on `kardia-guest`:
 crate-type = ["cdylib"]
 
 [dependencies]
-kardia-guest = "0.4"
+kardia-guest = "0.12"
 ```
 
 Implement `Guest` and `export!` it:
@@ -211,7 +211,7 @@ Implement `Guest` and `export!` it:
 use kardia_guest::{Guest, Host, Level, Map, Meta, Request, Result, Value, json};
 
 struct Counter {
-    count: u64,
+    count: std::sync::atomic::AtomicU64,
 }
 
 impl Guest for Counter {
@@ -224,14 +224,14 @@ impl Guest for Counter {
     fn apply(host: &Host, config: Value, _imports: Map<String, Value>) -> Result<Self> {
         host.provide("counter", &json!({ "config": config }))?;
         host.log(Level::Info, "counting");
-        Ok(Counter { count: 0 })
+        Ok(Counter { count: std::sync::atomic::AtomicU64::new(0) })
     }
 
-    fn call(&mut self, _: &Host, request: Request) -> Result<Value> {
+    fn call(&self, _: &Host, request: Request) -> Result<Value> {
         match request.method.as_str() {
             "increment" => {
-                self.count += 1;
-                Ok(json!(self.count))
+                let count = self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                Ok(json!(count))
             }
             method => Err(format!("unknown method {method}").into()),
         }
@@ -250,7 +250,9 @@ Each fiber running the plugin gets its own instance of the type.
 | `type Config: DeserializeOwned` | the plugin's configuration; `null` decodes as `{}` when it fails to decode as it is |
 | `fn meta() -> Meta` | what the module depends on and exports |
 | `fn apply(host, config, imports) -> Result<Self>` | starts an instance with its configuration and the values of the module's dependencies (keyed by resolved path) |
-| `fn call(&mut self, host, request) -> Result<Value>` | answers a call to a service the instance provided; the default fails with `<key> has no method <method>` |
+| `fn call(&self, host, request) -> Result<Value>` | answers a call to a service the instance provided; the default fails with `<key> has no method <method>` |
+| `fn reconfigure(&self, host, config) -> Result<()>` | hands a new configuration to a running instance, keeping its state; the default refuses |
+| `fn event(&self, host, name, payload)` | receives an event the host sent outside any call; only a `kardia-guest/3` process guest gets them |
 | `fn dispose(self, host)` | runs when the fiber is disposed, before the instance is dropped; the default does nothing |
 
 `Meta` describes the module:

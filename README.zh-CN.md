@@ -124,7 +124,7 @@ kardia path/to/kardia.yml
 
 可执行程序会自行启动 `std:fs` 与 `fs:local`，并以 `watch: true` 加载配置文件。
 
-Rust 0.3.0 包含 Server 系列以及 manual/retry/host 可配置恢复。从仓库根目录运行 `cargo run -p kardia -- examples/server.yml`；详见 [Server 指南](https://kardia-dev.netlify.app/docs/guide-server)和[原生验收](https://kardia-dev.netlify.app/docs/development-server)。
+门面 crate 包含 Server 系列以及 manual/retry/host 可配置恢复。从仓库根目录运行 `cargo run -p kardia -- examples/server.yml`；详见 [Server 指南](https://kardia-dev.netlify.app/docs/guide-server)和[原生验收](https://kardia-dev.netlify.app/docs/development-server)。
 
 ## 使用 Rust 编写插件
 
@@ -132,7 +132,7 @@ Rust 0.3.0 包含 Server 系列以及 manual/retry/host 可配置恢复。从仓
 
 ```toml
 [dependencies]
-kardia = "0.4"
+kardia = "0.12"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
@@ -237,14 +237,14 @@ cargo run -p kardia --example provider_consumer
 crate-type = ["cdylib"]
 
 [dependencies]
-kardia-guest = "0.4"
+kardia-guest = "0.12"
 ```
 
 ```rust
 use kardia_guest::{Guest, Host, Level, Map, Meta, Request, Result, Value, json};
 
 struct Counter {
-    count: u64,
+    count: std::sync::atomic::AtomicU64,
 }
 
 impl Guest for Counter {
@@ -257,14 +257,14 @@ impl Guest for Counter {
     fn apply(host: &Host, config: Value, _imports: Map<String, Value>) -> Result<Self> {
         host.provide("counter", &json!({ "config": config }))?;
         host.log(Level::Info, "counting");
-        Ok(Counter { count: 0 })
+        Ok(Counter { count: std::sync::atomic::AtomicU64::new(0) })
     }
 
-    fn call(&mut self, _: &Host, request: Request) -> Result<Value> {
+    fn call(&self, _: &Host, request: Request) -> Result<Value> {
         match request.method.as_str() {
             "increment" => {
-                self.count += 1;
-                Ok(json!(self.count))
+                let count = self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                Ok(json!(count))
             }
             method => Err(format!("unknown method {method}").into()),
         }
