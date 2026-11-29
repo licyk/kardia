@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::guest::{
     CallControl, Export, GuestFailure, GuestFailureKind, GuestHost, GuestInstance, cancelled, exited, timed_out,
 };
+use crate::process::actions::Answers;
 use crate::process::pipes::{self, Incoming, Shared};
 use crate::process::{ExitCause, GuestHandle, GuestProcess};
 
@@ -39,12 +40,13 @@ pub(crate) struct Options {
 struct Pending {
     done: Reply<Result<Result<Vec<u8>>, Fault>>,
     output: Vec<u8>,
-    cancelled: bool,
+    active: tokio::sync::watch::Sender<()>,
 }
 
 /// What the reader thread and the callers share: the exports in flight.
 struct Exchanges {
-    pending: Mutex<HashMap<u64, Pending>>,
+    /// A cancelled export retains just its id until the guest finishes it.
+    pending: Mutex<HashMap<u64, Option<Pending>>>,
     /// Why the guest is gone, once it is: the fault every waiter fails with.
     closed: Mutex<Option<Fault>>,
 }
@@ -103,7 +105,7 @@ impl Exchanges {
     fn close(&self, fault: Fault) {
         *self.closed.lock() = Some(fault.clone());
         // a waiter still waiting fails with the fault; one already answered keeps its result
-        for (_, pending) in self.pending.lock().drain() {
+        for pending in self.pending.lock().drain().filter_map(|(_, pending)| pending) {
             pending.done.send(Err(fault.clone()));
         }
     }
@@ -158,8 +160,12 @@ impl ProcessInstance {
     pub(crate) fn start(process: GuestProcess, host: GuestHost, options: &Options) -> Result<Self> {
         let (shared, incoming, wake) = pipes::start(process, options.frame_limit, host.logger())?;
         let host = Arc::new(host);
+        let answers = Answers::new(shared.clone(), host.clone()).inspect_err(|error| {
+            shared.kill(ExitCause::Killed(error.to_string()));
+            shared.reap();
+        })?;
         let instance = Self {
-            answers: Arc::new(answers(shared.clone(), host.clone())),
+            answers: Arc::new(answers),
             host,
             shared,
             wake,
@@ -233,7 +239,7 @@ impl ProcessInstance {
         };
         // Host calls are answered on their own thread, so the reader keeps
         // reading: a `ping` or a `cancel` must still arrive while an action waits.
-        let actions = answers(shared.clone(), host.clone());
+        let actions = self.answers.clone();
         if let Err(error) = crate::contained::spawn(
             "guest-reader",
             move || reader(incoming, &shared, &host, &exchanges, &actions),
@@ -255,6 +261,7 @@ impl ProcessInstance {
         input: Vec<u8>,
         id: u64,
         deadline: Option<Instant>,
+        control: &CallControl,
     ) -> Result<Result<Vec<u8>>, Fault> {
         let input = match input.as_slice() {
             [] => Value::Null,
@@ -271,12 +278,20 @@ impl ProcessInstance {
             if let Some(fault) = self.exchanges.closed.lock().clone() {
                 return Err(fault);
             }
-            pending.insert(id, Pending { done, output: Vec::new(), cancelled: false });
+            pending.insert(id, Some(Pending { done, output: Vec::new(), active: tokio::sync::watch::channel(()).0 }));
         }
         self.shared.send(&json!({ "id": id, "export": export.name(), "input": input }));
+        self.wake_on_cancel(id, control);
         // the reader answers with the guest's own result, unless the guest is
         // gone by then, which is a fault of the transport
         finished.wait(deadline)?
+    }
+
+    fn wake_on_cancel(&self, id: u64, control: &CallControl) {
+        let wake = self.wake.clone();
+        control.on_cancel(move || {
+            let _ = wake.send(Incoming::Cancel(id));
+        });
     }
 
     /// Sends the export of a version 1 or 2 guest and answers its host calls
@@ -344,7 +359,7 @@ impl ProcessInstance {
             }
             // an action may wait on the host, so it is answered off this thread
             if message.get("call").and_then(Value::as_str) == Some("invoke") {
-                self.answers.ask(&tagged(message.clone()));
+                self.answers.ask(&tagged(message.clone()), None);
                 continue;
             }
             let result = match message.get("call").and_then(Value::as_str) {
@@ -369,69 +384,6 @@ impl ProcessInstance {
 /// The guest broke the protocol and must be killed.
 fn protocol_fault(reason: String) -> Fault {
     Fault::Kill(GuestFailureKind::Killed, reason)
-}
-
-/// One host call waiting to be answered.
-struct Asking {
-    message: Value,
-}
-
-/// Hands host calls to the thread that answers them: it owns a runtime, so an
-/// action whose implementation is asynchronous can be awaited there while the
-/// reader keeps reading the guest. Calls are answered in order, which keeps the
-/// replies to one instance deterministic.
-struct Answers(Sender<Asking>);
-
-impl Answers {
-    fn ask(&self, message: &Value) {
-        let _ = self.0.send(Asking { message: message.clone() });
-    }
-}
-
-fn answers(shared: Arc<Shared>, host: Arc<GuestHost>) -> Answers {
-    let (queue, next) = std::sync::mpsc::channel::<Asking>();
-    let working = shared.clone();
-    let failing = shared.clone();
-    let _ = crate::contained::spawn(
-        "guest-actions",
-        move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-            let Ok(runtime) = runtime else {
-                working.kill(ExitCause::Killed("cannot answer host calls".into()));
-                working.reap();
-                return;
-            };
-            while let Ok(asking) = next.recv() {
-                let result = runtime.block_on(answer(&host, &asking.message));
-                let mut reply = match result {
-                    Ok(result) => json!({ "result": result }),
-                    Err(error) => json!({ "error": error.to_string() }),
-                };
-                // the reply reaches the call by `seq`, or by its export's `id` when the guest sent none
-                for key in ["seq", "id"] {
-                    if let Some(value) = asking.message.get(key) {
-                        reply[key] = value.clone();
-                    }
-                }
-                working.send(&reply);
-            }
-        },
-        move |reason| {
-            failing.kill(ExitCause::Killed(reason.clone()));
-            failing.reap();
-        },
-    );
-    Answers(queue)
-}
-
-/// Runs the host call in `message`, on the thread that may wait for it.
-async fn answer(host: &GuestHost, message: &Value) -> Result<Value> {
-    let text = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or_default();
-    let json = |key: &str| message.get(key).cloned().unwrap_or(Value::Null);
-    match message.get("call").and_then(Value::as_str) {
-        Some("invoke") => host.invoke_async(text("key"), text("method"), json("args")).await,
-        other => Err(Error::msg(format!("unexpected call from guest: {other:?}"))),
-    }
 }
 
 /// The next thing the guest sent, until `deadline`.
@@ -489,12 +441,9 @@ fn reader(incoming: Receiver<Incoming>, shared: &Shared, host: &GuestHost, excha
                 }
             }
             Ok(Incoming::Cancel(id)) => {
-                // the caller gave up: the guest is told, and ends the export when it sees it
-                if let Some(pending) = exchanges.pending.lock().get_mut(&id)
-                    && !pending.cancelled
-                {
-                    pending.cancelled = true;
+                if let Some(pending) = exchanges.pending.lock().get_mut(&id).and_then(Option::take) {
                     shared.send(&json!({ "cancel": id }));
+                    pending.done.send(Ok(Err(cancelled())));
                 }
             }
             Ok(Incoming::Closed(None)) | Err(_) => break,
@@ -523,8 +472,18 @@ fn handle(
     if message.get("call").is_some() {
         // an action may wait on the host, so it is answered off this thread: the
         // reader must keep reading, or a `ping` and a `cancel` could not arrive
+        let active = match message["id"].as_u64().and_then(|id| {
+            exchanges.pending.lock().get(&id).map(|entry| entry.as_ref().map(|pending| pending.active.subscribe()))
+        }) {
+            Some(None) => {
+                super::actions::reply(shared, message, Err(cancelled()));
+                return true;
+            }
+            Some(active) => active,
+            None => None,
+        };
         if message.get("call").and_then(Value::as_str) == Some("invoke") {
-            answers.ask(message);
+            answers.ask(message, active);
             return true;
         }
         let result = match message.get("call").and_then(Value::as_str) {
@@ -537,21 +496,7 @@ fn handle(
             Some("view") => host.view(message.get("key").and_then(Value::as_str).unwrap_or_default()),
             other => Err(Error::msg(format!("unexpected call from guest: {other:?}"))),
         };
-        let mut reply = match result {
-            Ok(result) => json!({ "result": result }),
-            Err(error) => json!({ "error": error.to_string() }),
-        };
-        if reply.get("error").and_then(Value::as_str).is_some_and(|error| error.starts_with("unexpected message")) {
-            broken(reply["error"].as_str().unwrap_or_default().to_string());
-            return false;
-        }
-        // the reply reaches the call by `seq`, or by its export's `id` when the guest sent none
-        for key in ["seq", "id"] {
-            if let Some(value) = message.get(key) {
-                reply[key] = value.clone();
-            }
-        }
-        shared.send(&reply);
+        super::actions::reply(shared, message, result);
         return true;
     }
     let Some(id) = message.get("id").and_then(Value::as_u64) else {
@@ -564,7 +509,9 @@ fn handle(
         return true;
     };
     if let Some(text) = message.get("output") {
-        entry.output = text.as_str().unwrap_or_default().as_bytes().to_vec();
+        if let Some(entry) = entry {
+            entry.output = text.as_str().unwrap_or_default().as_bytes().to_vec();
+        }
         return true;
     }
     let Some(status) = message.get("done").and_then(Value::as_i64) else {
@@ -573,13 +520,12 @@ fn handle(
         return false;
     };
     let status = status as i32;
-    let entry = pending.remove(&id).expect("found above");
+    let Some(entry) = pending.remove(&id).flatten() else { return true };
     drop(pending);
-    entry.done.send(Ok(match (entry.cancelled, status) {
-        (true, _) => Err(cancelled()),
-        (false, 0) => Ok(entry.output),
-        (false, _) if entry.output.is_empty() => Err(Error::msg(format!("guest failed with status {status}"))),
-        (false, _) => Err(Error::msg(String::from_utf8_lossy(&entry.output).into_owned())),
+    entry.done.send(Ok(match status {
+        0 => Ok(entry.output),
+        _ if entry.output.is_empty() => Err(Error::msg(format!("guest failed with status {status}"))),
+        _ => Err(Error::msg(String::from_utf8_lossy(&entry.output).into_owned())),
     }));
     true
 }
@@ -607,10 +553,6 @@ impl GuestInstance for ProcessInstance {
             *calls += 1;
             *calls
         };
-        let wake = self.wake.clone();
-        control.on_cancel(move || {
-            let _ = wake.send(Incoming::Cancel(id));
-        });
         let v3 = self.shared.protocol.load(Ordering::Acquire) >= 3;
         // a version 1 guest speaks one exchange at a time; under version 3 the
         // lifecycle exports still do, as they change the instance
@@ -624,8 +566,9 @@ impl GuestInstance for ProcessInstance {
             None
         };
         let result = if v3 {
-            self.exchange(export, input, id, deadline)
+            self.exchange(export, input, id, deadline, control)
         } else {
+            self.wake_on_cancel(id, control);
             self.exchange_serial(id, export, input, deadline)
         };
         match result {

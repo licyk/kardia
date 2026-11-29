@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{App, Kind, fiber, install, scratch};
-use kardia_core::{Context, Fiber, FiberState, PluginDef, Svc};
+use kardia_core::{Context, Fiber, FiberState, Svc};
 use kardia_hmr::{
     ExitCause, GuestCommand, GuestExited, GuestFailure, GuestFailureKind, GuestMeta, GuestProcess, GuestService,
     GuestStarted, ProcessGuest, ProcessSource, Spawner, StdSpawner, is_panic_contained,
@@ -168,6 +168,25 @@ async fn dropping_an_async_call_cancels_it_in_the_guest() {
     }
     assert_eq!(counted, 1);
     assert!(greeter.is_available());
+}
+
+#[test]
+fn a_soft_deadline_frees_the_host_worker_even_when_the_guest_ignores_cancel() {
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+    runtime.block_on(async {
+        let dir = scratch("process-soft-deadline");
+        let root = Context::new();
+        let (_, greeter) = start(&root, &ProcessGuest::new(GuestCommand::new(executable(&dir)))).await;
+        let handle = greeter.handle().unwrap();
+        let call = greeter.call_async("hang", Value::Null, None);
+        assert!(tokio::time::timeout(Duration::from_millis(200), call).await.is_err());
+        // With a single blocking worker, the next call can only run after
+        // cancellation releases the worker of the unresponsive export.
+        let pid = tokio::time::timeout(Duration::from_secs(5), greeter.call_async("pid", Value::Null, None)).await;
+        handle.kill();
+        handle.exited().await;
+        assert_eq!(pid.unwrap().unwrap(), json!(handle.id().unwrap()));
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -460,50 +479,76 @@ async fn a_panic_in_an_io_thread_kills_the_guest_with_the_panic_as_its_reason() 
     }
 }
 
-/// A host action that never answers: what a cancellation has to end.
-struct Never;
+struct WaitingAction {
+    entered: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
+}
 
-impl kardia_hmr::HostAction for Never {
-    fn call(&self, _: &str, _: Value) -> kardia_core::Result<Value> {
-        Err(kardia_core::Error::msg("use the asynchronous form"))
+impl kardia_hmr::HostAction for WaitingAction {
+    fn call(&self, _: &str, args: Value) -> kardia_core::Result<Value> {
+        Ok(args)
     }
 
-    fn call_async<'a>(&'a self, _: &'a str, _: Value) -> futures::future::BoxFuture<'a, kardia_core::Result<Value>> {
-        Box::pin(std::future::pending())
+    fn call_async<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> futures::future::BoxFuture<'a, kardia_core::Result<Value>> {
+        Box::pin(async move {
+            if method == "wait" {
+                let _drop = NotifyDrop(&self.dropped);
+                self.entered.notify_one();
+                std::future::pending().await
+            } else {
+                self.call(method, args)
+            }
+        })
+    }
+}
+
+struct NotifyDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
 #[tokio::test]
-async fn a_cancelled_call_stops_waiting_for_the_action_it_asked_for() {
+async fn a_cancelled_export_releases_its_host_action_while_other_actions_and_pings_continue() {
     let dir = scratch("process-cancel-action");
     let root = Context::new();
-    root.plugin_def(
-        &PluginDef::new(|ctx, _| async move {
-            kardia_hmr::register_action(&ctx, "host", Never)?;
-            Ok(())
-        }),
-        json!({}),
-    )
-    .unwrap()
-    .settled()
-    .await
-    .unwrap();
-    let (_fiber, greeter) = start(&root, &ProcessGuest::new(GuestCommand::new(executable(&dir)))).await;
-    // The guest asks the host for an action that never answers, and the caller
-    // gives up. The wait must end with that cancellation: the action must not
-    // run past the export it belongs to.
-    let asking = json!({ "key": "host", "method": "wait", "args": {} });
-    let call = tokio::spawn(greeter.call_async("invoke", asking, None));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    kardia_hmr::register_action(&root, "native", WaitingAction { entered: entered.clone(), dropped: dropped.clone() })
+        .unwrap();
+    let command = GuestCommand::new(install(&dir, &format!("greeter{EXE_SUFFIX}"), "native", Kind::Process));
+    let fiber =
+        root.plugin_def(&ProcessGuest::new(command).plugin(greeter_meta().inject("native")), json!({})).unwrap();
+    fiber.settled().await.unwrap();
+    let service = root.get_as::<GuestService>("greeter").unwrap();
+    let handle = service.handle().unwrap();
+    let ask = |method| json!({ "key": "native", "method": method, "args": 42 });
+    let wait = Duration::from_secs(5);
+    let call = tokio::spawn(service.call_async("invoke", ask("wait"), None));
+    tokio::time::timeout(wait, entered.notified()).await.unwrap();
+    handle.ping(wait).await.unwrap();
+    assert_eq!(service.call_async("invoke", ask("echo"), Some(wait)).await.unwrap(), json!(42));
     call.abort();
-    let answered = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(value) = greeter.call("pid", json!(null)) {
-                return value;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    assert!(answered.is_ok(), "the instance must still answer after a call was dropped");
+    assert!(call.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(wait, dropped.notified()).await.unwrap();
+    assert_eq!(service.call_async("invoke", ask("echo"), Some(wait)).await.unwrap(), json!(42));
+    assert!(handle.exit().is_none());
+
+    // An action sent through a detached host belongs to the instance. It
+    // outlives the calling export and is dropped when the process exits.
+    let detached = tokio::spawn(service.call_async("detached_invoke", Value::Null, None));
+    tokio::time::timeout(wait, entered.notified()).await.unwrap();
+    detached.abort();
+    assert!(detached.await.unwrap_err().is_cancelled());
+    assert_eq!(service.call_async("invoke", ask("echo"), Some(wait)).await.unwrap(), json!(42));
+    assert!(tokio::time::timeout(Duration::from_millis(50), dropped.notified()).await.is_err());
+    handle.kill();
+    handle.exited().await;
+    tokio::time::timeout(wait, dropped.notified()).await.unwrap();
 }

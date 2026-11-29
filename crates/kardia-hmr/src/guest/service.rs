@@ -59,7 +59,10 @@ impl GuestService {
 
     /// Calls the guest off the async workers, like [`GuestService::call`],
     /// or [`GuestService::call_timeout`] with a `timeout`. Dropping the future
-    /// cancels the call: the guest is told, and its result is dropped.
+    /// cancels the call. To bound a single request to a multiplexed process
+    /// guest, use `tokio::time::timeout(bound, service.call_async(method, args, None))`
+    /// with no process-wide export timeout. The cancellation releases the host
+    /// worker and tells the guest. The instance stays available for other calls.
     pub fn call_async(
         &self,
         method: &str,

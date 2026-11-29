@@ -123,14 +123,17 @@ fn serve_v3<G: Guest>(stdin: SharedReader) {
             "call" => {
                 let guest = instance.lock().unwrap().clone();
                 let Some(guest) = guest else {
-                    send(&json!({ "id": id, "output": "the guest has not been applied", "done": 1 }));
+                    send(&json!({ "id": id, "output": "the guest has not been applied" }));
+                    link.done(id, 1);
                     continue;
                 };
                 RUNNING.fetch_add(1, Ordering::AcqRel);
+                let link = link.clone();
                 std::thread::spawn(move || {
                     let status = crate::ffi::call_shared::<G>(host, len, &guest);
-                    send(&json!({ "id": id, "done": status }));
+                    drop(guest);
                     RUNNING.fetch_sub(1, Ordering::AcqRel);
+                    link.done(id, status);
                 });
             }
             "dispose" => {
@@ -144,7 +147,7 @@ fn serve_v3<G: Guest>(stdin: SharedReader) {
                         Some(Arc::try_unwrap(guest).unwrap_or_else(|_| unreachable!("no call in flight"))),
                     );
                 }
-                send(&json!({ "id": id, "done": 0 }));
+                link.done(id, 0);
                 return;
             }
             _ => {
@@ -166,7 +169,7 @@ fn serve_v3<G: Guest>(stdin: SharedReader) {
                     _ => 1,
                 };
                 *instance.lock().unwrap() = slot.map(Arc::new);
-                send(&json!({ "id": id, "done": status }));
+                link.done(id, status);
             }
         }
     }
@@ -191,6 +194,11 @@ struct Link {
 }
 
 impl Link {
+    fn done(&self, id: u64, status: i32) {
+        self.cancels.lock().unwrap().remove(&id);
+        send(&json!({ "id": id, "done": status }));
+    }
+
     /// The cancellation flag of export `id`, made when it is first asked for.
     fn cancel_of(&self, id: u64) -> Arc<AtomicBool> {
         self.cancels.lock().unwrap().entry(id).or_default().clone()
@@ -241,8 +249,8 @@ impl HostCalls for Detached {
     fn detached(&self) -> Arc<dyn HostCalls> {
         Arc::new(Detached {
             link: self.link.clone(),
-            id: self.id,
-            cancelled: self.cancelled.clone(),
+            id: 0,
+            cancelled: None,
             message: Arc::new(Mutex::new(Vec::new())),
         })
     }
@@ -285,7 +293,9 @@ fn read(link: &Link, sender: &Sender<Value>) {
         if let Some(id) = message.get("ping") {
             send(&json!({ "pong": id }));
         } else if let Some(id) = message.get("cancel").and_then(Value::as_u64) {
-            link.cancel_of(id).store(true, Ordering::Release);
+            if let Some(cancelled) = link.cancels.lock().unwrap().get(&id) {
+                cancelled.store(true, Ordering::Release);
+            }
         } else if let Some(seq) = message.get("seq").and_then(Value::as_u64) {
             if message.get("result").is_some() || message.get("error").is_some() {
                 let reply = match message.get("error") {
@@ -300,8 +310,14 @@ fn read(link: &Link, sender: &Sender<Value>) {
                     let _ = waiting.send(reply);
                 }
             }
-        } else if sender.send(message).is_err() {
-            return;
+        } else {
+            if let Some(id) = message.get("id").and_then(Value::as_u64) {
+                // A cancel may follow the export before the serving thread starts it.
+                link.cancel_of(id);
+            }
+            if sender.send(message).is_err() {
+                return;
+            }
         }
     }
     let _ = sender.send(Value::Null);

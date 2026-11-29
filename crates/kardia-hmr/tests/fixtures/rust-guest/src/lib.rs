@@ -34,8 +34,7 @@ impl Guest for Greeter {
     type Config = Value;
 
     fn meta() -> Meta {
-        let meta =
-            Meta::plugin(std::env::var("GREETER_NAME").unwrap_or_else(|_| "greeter".into())).provide("greeter");
+        let meta = Meta::plugin(std::env::var("GREETER_NAME").unwrap_or_else(|_| "greeter".into())).provide("greeter");
         // Built with this feature, the guest declares the host action a test
         // registers under `native`, so reaching an asynchronous one is testable.
         if cfg!(feature = "native-action") { meta.inject("native") } else { meta }
@@ -65,6 +64,7 @@ impl Guest for Greeter {
                 let text = |key: &str| args[key].as_str().unwrap_or_default().to_string();
                 host.invoke(&text("key"), &text("method"), &args["args"])
             }
+            "detached_invoke" => host.detached().invoke("native", "wait", &Value::Null),
             "print" => {
                 println!("not a protocol message");
                 Ok(json!(null))

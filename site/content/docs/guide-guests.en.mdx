@@ -299,7 +299,7 @@ Where an asynchronous action runs depends on the transport, and all three answer
 - a **process** guest's calls are answered off the thread that reads the instance, so a `ping` and a `cancel` still arrive while an action waits;
 - a **WASM** or **dylib** guest reaches its host through a callback that must return a number, so the instance keeps one thread that owns a runtime: the callback hands it the action and waits for the answer. The call into the guest already runs on a blocking thread, so no async worker waits on it.
 
-A cancellation ends the wait with the export it belongs to, so an action never runs past the deadline that killed the guest.
+With `kardia-guest/3`, asynchronous actions from concurrent calls may finish in any order. To bound a single request, leave the process export timeout unset and await `tokio::time::timeout(bound, service.call_async(method, args, None))`. When the wait expires, Kardia frees the host worker, cancels the pending asynchronous host action of that export and tells the guest to cancel. Guest code observes cancellation cooperatively. Other calls, events and `GuestHandle::ping` can continue. A host can count successive expired waits and stop the instance according to its recovery policy.
 
 ### Reconfiguring in place [#reconfigure]
 

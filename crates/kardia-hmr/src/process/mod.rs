@@ -2,6 +2,7 @@
 //! guest ABI as JSON lines over its stdin and stdout (see the crate docs),
 //! so a crashing guest fails only its own fiber.
 
+mod actions;
 mod command;
 mod guest;
 mod handle;
