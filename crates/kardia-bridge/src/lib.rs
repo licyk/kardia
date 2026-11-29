@@ -21,7 +21,10 @@
 //!   bridge, where a forgotten filter is a leak.
 //! * **Calls** go both ways and are asynchronous: a call into a client fails
 //!   with `Timeout` after [`BridgeOptions::timeout`], and with `Unavailable`
-//!   once the client is gone.
+//!   once the client is gone. For calls into the host, set a default with
+//!   [`Bridge::with_endpoint_timeout`] or a service deadline with
+//!   [`BridgeExt::expose_within`]. On expiry the bridge drops the endpoint
+//!   future and replies with `Timeout`. The session can make further calls.
 //!
 //! Effects never cross the bridge: each side reverts its own, and the bridge
 //! keeps the other side's view in step.

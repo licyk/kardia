@@ -211,6 +211,48 @@ async fn calls_into_a_client_time_out() {
     assert!(matches!(error, BridgeError::Timeout { .. }), "{error:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn host_endpoint_deadlines_drop_only_the_expired_call() {
+    let root = Context::new();
+    let seconds = Duration::from_secs;
+    let bridge = Bridge::with_endpoint_timeout(BridgeOptions::default(), Some(seconds(1)));
+    root.plugin_def(&bridge.plugin(), Value::Null).unwrap().settled().await.unwrap();
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let installed = permit.clone();
+    let plugin = PluginDef::new(move |ctx, _| {
+        let permit = installed.clone();
+        async move {
+            let bridge = ctx.get::<Bridge>()?;
+            let wait = move |method: String, _: Value| {
+                let permit = permit.clone();
+                async move {
+                    let _permit = permit.acquire().await.unwrap();
+                    if method == "never" {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok(Value::Null)
+                }
+            };
+            bridge.expose("default", wait.clone())?;
+            bridge.expose_within("extended", wait, Duration::from_secs(3))?;
+            Ok(())
+        }
+    })
+    .inject([Bridge::NAME]);
+    root.plugin_def(&plugin, Value::Null).unwrap().settled().await.unwrap();
+    let client = Client::open(&bridge, "main").await;
+    for (service, elapsed) in [("default", seconds(1)), ("extended", seconds(3))] {
+        let start = tokio::time::Instant::now();
+        let result = client.request(json!({ "type": "call", "service": service, "method": "never" })).await;
+        assert!(matches!(result, Err(BridgeError::Timeout { .. })), "{result:?}");
+        assert_eq!(start.elapsed(), elapsed);
+        assert_eq!(permit.available_permits(), 1);
+    }
+    let result = client.request(json!({ "type": "call", "service": "extended", "method": "finish" })).await;
+    assert_eq!(result.unwrap(), Value::Null);
+}
+
 #[tokio::test]
 async fn a_new_session_of_the_same_client_replaces_the_old_one() {
     let (root, bridge) = host(BridgeOptions::default()).await;

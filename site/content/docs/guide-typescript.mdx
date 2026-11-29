@@ -172,6 +172,8 @@ async fn kardia_bridge(
 }
 ```
 
+客户端调用 Rust 服务时默认没有截止时间。宿主可用 `Bridge::with_endpoint_timeout(options, Some(duration))` 设置默认期限，插件可用 `bridge.expose_within(name, endpoint, duration)` 为单个服务指定期限。超时后，客户端收到 `timeout`，桥会丢弃该调用的 future，会话仍可继续使用。`BridgeOptions::timeout` 控制宿主调用客户端的期限。
+
 窗口销毁时调用 `bridge.close_client(label)`。页面重新加载无需处理：新会话会替换同一标签的旧会话。
 
 ### 客户端：`@kardiajs/bridge` 与 `@kardiajs/tauri` [#client]

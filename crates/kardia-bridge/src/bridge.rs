@@ -63,10 +63,18 @@ impl Default for Bridge {
 
 impl Bridge {
     pub fn new(options: BridgeOptions) -> Self {
+        Self::with_endpoint_timeout(options, None)
+    }
+
+    /// Sets the default deadline for client calls into exposed host endpoints.
+    /// With `None`, these calls have no deadline. An exposure can choose its
+    /// own deadline with [`BridgeExt::expose_within`].
+    pub fn with_endpoint_timeout(options: BridgeOptions, endpoint_timeout: Option<Duration>) -> Self {
         Self {
             hub: Arc::new(Hub {
                 timeout: options.timeout,
                 max_in_flight: options.max_in_flight,
+                endpoint_timeout,
                 state: Mutex::new(HubState::default()),
             }),
         }
@@ -170,14 +178,34 @@ pub trait BridgeExt {
     /// plugin: it is withdrawn when that plugin stops. Fails if `name` is
     /// already exposed.
     fn expose(&self, name: &str, endpoint: impl Endpoint) -> Result<EffectHandle>;
+
+    /// Exposes `endpoint` with a deadline specific to this service. A call
+    /// that exceeds it returns `Timeout` and drops its endpoint future.
+    fn expose_within(&self, name: &str, endpoint: impl Endpoint, timeout: Duration) -> Result<EffectHandle>;
 }
 
 impl BridgeExt for Svc<Bridge> {
     fn expose(&self, name: &str, endpoint: impl Endpoint) -> Result<EffectHandle> {
-        let hub = self.hub.clone();
+        self.hub.expose(self.caller(), name, endpoint, self.hub.endpoint_timeout)
+    }
+
+    fn expose_within(&self, name: &str, endpoint: impl Endpoint, timeout: Duration) -> Result<EffectHandle> {
+        self.hub.expose(self.caller(), name, endpoint, Some(timeout))
+    }
+}
+
+impl Hub {
+    fn expose(
+        self: &Arc<Self>,
+        caller: &Context,
+        name: &str,
+        endpoint: impl Endpoint,
+        timeout: Option<Duration>,
+    ) -> Result<EffectHandle> {
+        let hub = self.clone();
         let endpoint: Arc<dyn Endpoint> = Arc::new(endpoint);
-        self.caller().effect_sync(format!("bridge.expose({name:?})"), |scope| {
-            let id = hub.add_exposure(name, endpoint)?;
+        caller.effect_sync(format!("bridge.expose({name:?})"), |scope| {
+            let id = hub.add_exposure(name, endpoint, timeout)?;
             let name = name.to_string();
             scope.defer_fn(move || hub.remove_exposure(&name, id));
             Ok(())
@@ -188,6 +216,7 @@ impl BridgeExt for Svc<Bridge> {
 struct Hub {
     timeout: Duration,
     max_in_flight: Option<usize>,
+    endpoint_timeout: Option<Duration>,
     state: Mutex<HubState>,
 }
 
@@ -205,6 +234,7 @@ struct Exposure {
     id: u64,
     value: Value,
     endpoint: Arc<dyn Endpoint>,
+    timeout: Option<Duration>,
 }
 
 impl HubState {
@@ -270,8 +300,14 @@ impl Hub {
             }
             ClientRequest::Call { session, service, method, args } => {
                 self.session(session)?;
-                let endpoint = self.endpoint(&service)?;
-                endpoint.call(method, args).await
+                let (endpoint, timeout) = self.endpoint(&service)?;
+                if let Some(timeout) = timeout {
+                    tokio::time::timeout(timeout, endpoint.call(method.clone(), args)).await.map_err(|_| {
+                        BridgeError::timeout(format!("{service}.{method} did not answer within {timeout:?}"))
+                    })?
+                } else {
+                    endpoint.call(method, args).await
+                }
             }
             ClientRequest::Resolve { session, id, value } => {
                 self.session(session)?.settle(id, Ok(value));
@@ -346,13 +382,13 @@ impl Hub {
             .ok_or_else(|| BridgeError::unavailable(format!("session {id} is closed")))
     }
 
-    fn endpoint(&self, name: &str) -> Result<Arc<dyn Endpoint>, BridgeError> {
+    fn endpoint(&self, name: &str) -> Result<(Arc<dyn Endpoint>, Option<Duration>), BridgeError> {
         let state = self.state.lock();
         let exposure = state
             .exposures
             .get(name)
             .ok_or_else(|| BridgeError::unavailable(format!("service {name} is not available")))?;
-        Ok(exposure.endpoint.clone())
+        Ok((exposure.endpoint.clone(), exposure.timeout))
     }
 
     fn take_sessions(&self, predicate: impl Fn(&Session) -> bool) -> Vec<Arc<Session>> {
@@ -375,7 +411,7 @@ impl Hub {
         });
     }
 
-    fn add_exposure(&self, name: &str, endpoint: Arc<dyn Endpoint>) -> Result<u64> {
+    fn add_exposure(&self, name: &str, endpoint: Arc<dyn Endpoint>, timeout: Option<Duration>) -> Result<u64> {
         let mut state = self.state.lock();
         if state.exposures.contains_key(name) {
             return Err(kardia_core::Error::msg(format!("service {name} is already exposed")));
@@ -383,7 +419,7 @@ impl Hub {
         state.next_exposure += 1;
         let id = state.next_exposure;
         let value = endpoint.value();
-        state.exposures.insert(name.to_string(), Exposure { id, value, endpoint });
+        state.exposures.insert(name.to_string(), Exposure { id, value, endpoint, timeout });
         self.announce(state);
         Ok(id)
     }

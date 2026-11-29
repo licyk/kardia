@@ -172,6 +172,8 @@ async fn kardia_bridge(
 }
 ```
 
+Calls from clients into exposed Rust services have no deadline by default. Construct the bridge with `Bridge::with_endpoint_timeout(options, Some(duration))` to bound them. A plugin can use `bridge.expose_within(name, endpoint, duration)` to give one service its own deadline. On expiry the client receives `timeout` and the bridge drops that call's future. The session remains usable. `BridgeOptions::timeout` controls calls in the other direction.
+
 Call `bridge.close_client(label)` when a window is destroyed. A reloaded page needs nothing: its new session replaces the old one with the same label.
 
 ### Client: `@kardiajs/bridge` and `@kardiajs/tauri` [#client]
