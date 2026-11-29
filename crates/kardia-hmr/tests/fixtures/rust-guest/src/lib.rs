@@ -32,7 +32,11 @@ impl Guest for Greeter {
     type Config = Value;
 
     fn meta() -> Meta {
-        Meta::plugin(std::env::var("GREETER_NAME").unwrap_or_else(|_| "greeter".into())).provide("greeter")
+        let meta =
+            Meta::plugin(std::env::var("GREETER_NAME").unwrap_or_else(|_| "greeter".into())).provide("greeter");
+        // Built with this feature, the guest declares the host action a test
+        // registers under `native`, so reaching an asynchronous one is testable.
+        if cfg!(feature = "native-action") { meta.inject("native") } else { meta }
     }
 
     fn apply(host: &Host, config: Value, imports: Map<String, Value>) -> Result<Self> {

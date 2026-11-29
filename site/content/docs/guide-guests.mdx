@@ -272,10 +272,32 @@ kardia_guest::export!(Counter);
 | `log(level, text)` | 以插件的身份记录日志（`Level::Error` … `Level::Debug`） |
 | `provide(key, &value)` | 提供服务 `key`，其 JSON 视图为 `value`；对它的调用会到达 `Guest::call`。纤程被释放时撤回。该键必须用 `Meta::provide` 声明：宿主拒绝其他任何键，且不提供任何东西。 |
 | `view(key)` | 用 `Meta::inject` 声明的服务（或由本插件及其祖先提供的服务）的 JSON 视图，按插件所声明 `inject` 的受检访问规则读取 |
-| `invoke(key, method, &args)` | 调用另一个访客提供的服务 |
+| `invoke(key, method, &args)` | 调用另一个访客提供的服务，或宿主以 `key` 注册的宿主方法（见[宿主方法](#host-actions)） |
 | `cancelled()` | 宿主是否已取消正在运行的导出，以便耗时的调用提前结束；只有以 `kardia-guest/2` 服务的进程访客会收到通知 |
 
 在 Rust 宿主代码中，通过 `GuestService` 调用访客的服务（见[上文](#guest-service)）。
+
+### 宿主方法 [#host-actions]
+
+`GuestService` 是另一个访客提供的服务。**宿主方法**（host action）则是反方向：嵌入宿主用 `register_action(ctx, key, action)` 注册自己的实现，访客像调用其他服务一样通过 `invoke` 到达它，并在 `Meta::inject` 中声明该键。方法可以是异步的：`HostAction` 有 `call` 与 `call_async`，后者默认调用前者，因此同步实现不需要任何改动。
+
+```rust
+impl HostAction for Sessions {
+    fn call(&self, _: &str, _: Value) -> Result<Value> {
+        Err(Error::msg("use the asynchronous form"))
+    }
+    fn call_async<'a>(&'a self, method: &'a str, args: Value) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move { self.list(method, args).await })
+    }
+}
+```
+
+异步方法在哪里执行取决于传输方式，三种都能答复：
+
+- **进程**访客的调用在读取实例的线程之外答复，因此方法等待期间 `ping` 与 `cancel` 仍能到达；
+- **WASM** 或 **dylib** 访客通过必须返回一个整数的回调到达宿主，因此实例保留一个持有 runtime 的线程：回调把方法交给它并等待答复。对访客的调用本就在阻塞线程上执行，所以不占用 async worker。
+
+取消会随着所属导出一起结束这次等待，因此方法不会越过杀死访客的那个截止时间继续运行。
 
 ### 构建 [#build]
 

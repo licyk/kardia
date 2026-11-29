@@ -272,10 +272,32 @@ Each fiber running the plugin gets its own instance of the type.
 | `log(level, text)` | logs as the plugin (`Level::Error` … `Level::Debug`) |
 | `provide(key, &value)` | provides the service `key`, whose JSON view is `value`; calls to it arrive at `Guest::call`. It is withdrawn when the fiber is disposed. The key must be declared with `Meta::provide`: the host refuses any other, and provides nothing. |
 | `view(key)` | the JSON view of a service declared with `Meta::inject` (or provided by this plugin or its ancestors), with the checked access of the plugin's declared `inject` |
-| `invoke(key, method, &args)` | calls a service provided by another guest |
+| `invoke(key, method, &args)` | calls a service provided by another guest, or a host action the host registered under `key` (see [host actions](#host-actions)) |
 | `cancelled()` | whether the host cancelled the running export, so a long call may stop early; only a process guest served under `kardia-guest/2` is told |
 
 From Rust host code, a guest's services are called through `GuestService` (see [above](#guest-service)).
+
+### Host actions [#host-actions]
+
+A `GuestService` is another guest's service. A **host action** is the other direction: the embedding host registers its own implementation with `register_action(ctx, key, action)`, and a guest reaches it through `invoke` like any other service, declaring the key in `Meta::inject`. An action may be asynchronous: `HostAction` has `call`, and `call_async`, whose default runs `call`, so a synchronous implementation needs nothing.
+
+```rust
+impl HostAction for Sessions {
+    fn call(&self, _: &str, _: Value) -> Result<Value> {
+        Err(Error::msg("use the asynchronous form"))
+    }
+    fn call_async<'a>(&'a self, method: &'a str, args: Value) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move { self.list(method, args).await })
+    }
+}
+```
+
+Where an asynchronous action runs depends on the transport, and all three answer it:
+
+- a **process** guest's calls are answered off the thread that reads the instance, so a `ping` and a `cancel` still arrive while an action waits;
+- a **WASM** or **dylib** guest reaches its host through a callback that must return a number, so the instance keeps one thread that owns a runtime: the callback hands it the action and waits for the answer. The call into the guest already runs on a blocking thread, so no async worker waits on it.
+
+A cancellation ends the wait with the export it belongs to, so an action never runs past the deadline that killed the guest.
 
 ### Building [#build]
 

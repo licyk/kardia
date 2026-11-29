@@ -31,5 +31,7 @@ serde_json = "1"
 [features]
 v2 = []
 kardia-names = []
+# Declares a host action under `native`, so a test can reach an asynchronous one.
+native-action = []
 
 [workspace]

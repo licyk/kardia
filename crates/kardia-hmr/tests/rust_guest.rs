@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use common::{App, Kind, artifact, fiber, install, scratch};
 use kardia_hmr::{DylibSource, ProcessSource, WasmSource};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn dylib(dir: &Path, version: &str) -> PathBuf {
     install(dir, &format!("greeter{DLL_SUFFIX}"), version, Kind::Dylib)
@@ -253,4 +253,48 @@ fn sdk_guests_export_both_name_sets() {
         assert_eq!(ty("kardia"), ty("cordis"), "kardia_{name}");
     }
     assert!(module.imports().all(|import| import.module() == "cordis"));
+}
+
+/// An action whose implementation is asynchronous: the FFI callback cannot
+/// await it, so the instance's awaiting thread answers instead.
+struct Waiting;
+
+impl kardia_hmr::HostAction for Waiting {
+    fn call(&self, _: &str, _: Value) -> kardia_core::Result<Value> {
+        Err(kardia_core::Error::msg("use the asynchronous form"))
+    }
+
+    fn call_async<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> futures::future::BoxFuture<'a, kardia_core::Result<Value>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            Ok(json!({ "waited": method, "args": args }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_dylib_guest_reaches_an_asynchronous_action() {
+    let dir = scratch("dylib-async-action");
+    let app = App::setup(DylibSource).await;
+    app.root
+        .plugin_def(
+            &kardia_core::PluginDef::new(|ctx, _| async move {
+                kardia_hmr::register_action(&ctx, "native", Waiting)?;
+                Ok(())
+            }),
+            json!({}),
+        )
+        .unwrap()
+        .settled()
+        .await
+        .unwrap();
+    // built with `native-action`, so its metadata declares the key above
+    app.load(&dylib(&dir, "native"), json!({})).await;
+    let greeter = app.service("greeter");
+    let request = json!({ "key": "native", "method": "hello", "args": 2 });
+    assert_eq!(greeter.call("invoke", request).unwrap(), json!({ "waited": "hello", "args": 2 }));
 }
