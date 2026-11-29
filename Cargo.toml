@@ -25,7 +25,7 @@ kardia-http = { path = "crates/kardia-http", version = "0.10.0" }
 # members opt into preserve-order themselves, so that kardia-hmr can leave serde_json's preserve_order to its embedder
 kardia-loader = { path = "crates/kardia-loader", version = "0.10.0", default-features = false }
 kardia-include = { path = "crates/kardia-include", version = "0.10.0" }
-kardia-hmr = { path = "crates/kardia-hmr", version = "0.10.0" }
+kardia-hmr = { path = "crates/kardia-hmr", version = "0.10.1" }
 kardia-bridge = { path = "crates/kardia-bridge", version = "0.10.0" }
 tokio = { version = "1.47", features = ["rt", "sync", "time", "macros"] }
 futures = "0.3"
