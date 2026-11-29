@@ -1,5 +1,7 @@
 //! Host-side methods a guest may call from its `invoke`.
 
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use kardia_core::{Context, Result};
 use serde_json::Value;
 
@@ -14,6 +16,14 @@ use serde_json::Value;
 pub trait HostAction: Send + Sync + 'static {
     /// Calls `method` with the JSON arguments the guest sent.
     fn call(&self, method: &str, args: Value) -> Result<Value>;
+
+    /// Answers `method`; a host whose implementation is asynchronous overrides
+    /// this, and the guest's call is awaited rather than run on the thread that
+    /// reads the instance. The default runs [`HostAction::call`], so a
+    /// synchronous implementation keeps working unchanged.
+    fn call_async<'a>(&'a self, method: &'a str, args: Value) -> BoxFuture<'a, Result<Value>> {
+        async move { self.call(method, args) }.boxed()
+    }
 }
 
 /// Registers `action` under `key`, for as long as the calling plugin runs.

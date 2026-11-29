@@ -123,6 +123,8 @@ pub(crate) struct ProcessInstance {
     broken: Mutex<Option<Error>>,
     /// What a version 1 guest sends, read by the export it belongs to.
     legacy: Mutex<Option<Receiver<Incoming>>>,
+    /// Answers host calls off the reader, so an action may wait on the host.
+    answers: Arc<Answers>,
 }
 
 enum Received {
@@ -155,8 +157,10 @@ impl ProcessInstance {
     /// Starts the threads of a spawned process and completes the handshake.
     pub(crate) fn start(process: GuestProcess, host: GuestHost, options: &Options) -> Result<Self> {
         let (shared, incoming, wake) = pipes::start(process, options.frame_limit, host.logger())?;
+        let host = Arc::new(host);
         let instance = Self {
-            host: Arc::new(host),
+            answers: Arc::new(answers(shared.clone(), host.clone())),
+            host,
             shared,
             wake,
             exchanges: Arc::new(Exchanges { pending: Mutex::new(HashMap::new()), closed: Mutex::new(None) }),
@@ -227,9 +231,14 @@ impl ProcessInstance {
                 shared.reap();
             }
         };
-        if let Err(error) =
-            crate::contained::spawn("guest-reader", move || reader(incoming, &shared, &host, &exchanges), failed)
-        {
+        // Host calls are answered on their own thread, so the reader keeps
+        // reading: a `ping` or a `cancel` must still arrive while an action waits.
+        let actions = answers(shared.clone(), host.clone());
+        if let Err(error) = crate::contained::spawn(
+            "guest-reader",
+            move || reader(incoming, &shared, &host, &exchanges, &actions),
+            failed,
+        ) {
             // no reader: nothing would ever answer
             self.fault(Fault::Kill(
                 GuestFailureKind::Killed,
@@ -333,11 +342,21 @@ impl ProcessInstance {
             if cancel && message.get("call").is_some() {
                 continue;
             }
-            let result = match answer(&self.host, &message) {
-                Err(error) if error.to_string().starts_with("unexpected message") => {
-                    return Err(protocol_fault(error.to_string()));
-                }
-                result => result,
+            // an action may wait on the host, so it is answered off this thread
+            if message.get("call").and_then(Value::as_str) == Some("invoke") {
+                self.answers.ask(&tagged(message.clone()));
+                continue;
+            }
+            let result = match message.get("call").and_then(Value::as_str) {
+                Some("provide") => self
+                    .host
+                    .provide(
+                        message.get("key").and_then(Value::as_str).unwrap_or_default(),
+                        message.get("value").cloned().unwrap_or(Value::Null),
+                    )
+                    .map(|()| Value::Null),
+                Some("view") => self.host.view(message.get("key").and_then(Value::as_str).unwrap_or_default()),
+                other => Err(Error::msg(format!("unexpected call from guest: {other:?}"))),
             };
             self.shared.send(&tagged(match result {
                 Ok(result) => json!({ "result": result }),
@@ -352,15 +371,66 @@ fn protocol_fault(reason: String) -> Fault {
     Fault::Kill(GuestFailureKind::Killed, reason)
 }
 
-/// Runs the host call in `message`.
-fn answer(host: &GuestHost, message: &Value) -> Result<Value> {
+/// One host call waiting to be answered.
+struct Asking {
+    message: Value,
+}
+
+/// Hands host calls to the thread that answers them: it owns a runtime, so an
+/// action whose implementation is asynchronous can be awaited there while the
+/// reader keeps reading the guest. Calls are answered in order, which keeps the
+/// replies to one instance deterministic.
+struct Answers(Sender<Asking>);
+
+impl Answers {
+    fn ask(&self, message: &Value) {
+        let _ = self.0.send(Asking { message: message.clone() });
+    }
+}
+
+fn answers(shared: Arc<Shared>, host: Arc<GuestHost>) -> Answers {
+    let (queue, next) = std::sync::mpsc::channel::<Asking>();
+    let working = shared.clone();
+    let failing = shared.clone();
+    let _ = crate::contained::spawn(
+        "guest-actions",
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            let Ok(runtime) = runtime else {
+                working.kill(ExitCause::Killed("cannot answer host calls".into()));
+                working.reap();
+                return;
+            };
+            while let Ok(asking) = next.recv() {
+                let result = runtime.block_on(answer(&host, &asking.message));
+                let mut reply = match result {
+                    Ok(result) => json!({ "result": result }),
+                    Err(error) => json!({ "error": error.to_string() }),
+                };
+                // the reply reaches the call by `seq`, or by its export's `id` when the guest sent none
+                for key in ["seq", "id"] {
+                    if let Some(value) = asking.message.get(key) {
+                        reply[key] = value.clone();
+                    }
+                }
+                working.send(&reply);
+            }
+        },
+        move |reason| {
+            failing.kill(ExitCause::Killed(reason.clone()));
+            failing.reap();
+        },
+    );
+    Answers(queue)
+}
+
+/// Runs the host call in `message`, on the thread that may wait for it.
+async fn answer(host: &GuestHost, message: &Value) -> Result<Value> {
     let text = |key: &str| message.get(key).and_then(Value::as_str).unwrap_or_default();
     let json = |key: &str| message.get(key).cloned().unwrap_or(Value::Null);
     match message.get("call").and_then(Value::as_str) {
-        Some("provide") => host.provide(text("key"), json("value")).map(|()| Value::Null),
-        Some("view") => host.view(text("key")),
-        Some("invoke") => host.invoke(text("key"), text("method"), json("args")),
-        _ => Err(Error::msg(format!("unexpected message from guest: {message}"))),
+        Some("invoke") => host.invoke_async(text("key"), text("method"), json("args")).await,
+        other => Err(Error::msg(format!("unexpected call from guest: {other:?}"))),
     }
 }
 
@@ -405,7 +475,7 @@ impl ProcessInstance {
 
 /// Reads the guest's messages under `kardia-guest/3` and hands each to what
 /// waits for it, until the guest is gone. Host calls run here.
-fn reader(incoming: Receiver<Incoming>, shared: &Shared, host: &GuestHost, exchanges: &Exchanges) {
+fn reader(incoming: Receiver<Incoming>, shared: &Shared, host: &GuestHost, exchanges: &Exchanges, answers: &Answers) {
     let broken = |reason: String| {
         shared.kill(ExitCause::Killed(reason.clone()));
         shared.reap();
@@ -414,7 +484,7 @@ fn reader(incoming: Receiver<Incoming>, shared: &Shared, host: &GuestHost, excha
     loop {
         match incoming.recv() {
             Ok(Incoming::Message(message)) => {
-                if !handle(&message, shared, host, exchanges, &broken) {
+                if !handle(&message, shared, host, exchanges, answers, &broken) {
                     return;
                 }
             }
@@ -442,9 +512,31 @@ fn reader(incoming: Receiver<Incoming>, shared: &Shared, host: &GuestHost, excha
 
 /// Hands one message to what waits for it; `false` when the guest broke the
 /// protocol and was killed for it.
-fn handle(message: &Value, shared: &Shared, host: &GuestHost, exchanges: &Exchanges, broken: &dyn Fn(String)) -> bool {
+fn handle(
+    message: &Value,
+    shared: &Shared,
+    host: &GuestHost,
+    exchanges: &Exchanges,
+    answers: &Answers,
+    broken: &dyn Fn(String),
+) -> bool {
     if message.get("call").is_some() {
-        let result = answer(host, message);
+        // an action may wait on the host, so it is answered off this thread: the
+        // reader must keep reading, or a `ping` and a `cancel` could not arrive
+        if message.get("call").and_then(Value::as_str) == Some("invoke") {
+            answers.ask(message);
+            return true;
+        }
+        let result = match message.get("call").and_then(Value::as_str) {
+            Some("provide") => host
+                .provide(
+                    message.get("key").and_then(Value::as_str).unwrap_or_default(),
+                    message.get("value").cloned().unwrap_or(Value::Null),
+                )
+                .map(|()| Value::Null),
+            Some("view") => host.view(message.get("key").and_then(Value::as_str).unwrap_or_default()),
+            other => Err(Error::msg(format!("unexpected call from guest: {other:?}"))),
+        };
         let mut reply = match result {
             Ok(result) => json!({ "result": result }),
             Err(error) => json!({ "error": error.to_string() }),

@@ -102,6 +102,24 @@ impl GuestHost {
         }
     }
 
+    /// [`GuestHost::invoke`] for the transports that can wait: a host action
+    /// answers through its asynchronous form, so the thread that reads the
+    /// guest keeps reading while the action runs. A guest-provided service
+    /// stays synchronous: it answers on this instance's own reader.
+    pub async fn invoke_async(&self, key: &str, method: &str, args: Value) -> Result<Value> {
+        let ctx = self.ctx()?;
+        if let Ok(service) = ctx.get_as::<GuestService>(key) {
+            let _answering = self.slot.upgrade().map(|slot| Slot::answering(&slot));
+            return service.call(method, args);
+        }
+        match ctx.get_as::<super::Registered>(key) {
+            Ok(registered) => registered.0.call_async(method, args).await,
+            Err(_) => Err(kardia_core::Error::msg(format!(
+                "no service \"{key}\": a guest provides none under that name, and the host registered no action there"
+            ))),
+        }
+    }
+
     #[cfg(feature = "process")]
     pub(crate) fn logger(&self) -> Option<kardia_core::Logger> {
         self.ctx.as_ref().map(Context::logger)
